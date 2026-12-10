@@ -944,14 +944,25 @@ def stream_chat(handler, model, resp, include_usage, acct=None):
             resp.close()
         except Exception:
             pass
-    if failed is not None and completed is None:
-        log.error("upstream failed mid-stream: %s", extract_err(failed))
+    if completed is None:
+        if failed is not None:
+            log.error("upstream failed mid-stream: %s", extract_err(failed))
+        else:
+            log.error("upstream stream ended without response.completed")
         if acct is not None:
             note_failure(acct)
     elif acct is not None:
         note_success(acct)
     usage = map_usage((completed or {}).get("usage"))
-    chunk({}, finish="tool_calls" if tc_index else "stop")
+    # Mirror finalize_from_response: truncation is "length"; a failed or cut-off
+    # stream must not look like a normal completion (Pi maps unknown reasons to error).
+    if completed is not None and completed.get("status") == "incomplete":
+        finish = "length"
+    elif completed is None:
+        finish = "error"
+    else:
+        finish = "tool_calls" if tc_index else "stop"
+    chunk({}, finish=finish)
     if include_usage and usage:
         handler.sse_write({"id": cid, "object": "chat.completion.chunk", "created": created,
                            "model": model, "choices": [], "usage": usage})

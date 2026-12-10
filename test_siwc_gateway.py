@@ -186,5 +186,42 @@ class GatewayTests(unittest.TestCase):
         self.assertGreater(gw.find_account('acct1')['cooldown_until'], gw.now())
 
 
+    def test_stream_chat_finish_reason_matches_outcome(self):
+        class Handler:
+            def __init__(self):
+                self.frames = []
+                self.wfile = io.BytesIO()
+
+            def send_response(self, *args):
+                pass
+
+            def send_header(self, *args):
+                pass
+
+            def end_headers(self):
+                pass
+
+            def sse_write(self, obj):
+                self.frames.append(obj)
+
+        def sse(*events):
+            return io.BytesIO(b''.join(b'data: ' + json.dumps(e).encode() + b'\n\n' for e in events))
+
+        cases = (
+            ([{'type': 'response.completed', 'response': {'status': 'completed', 'output': []}}], 'stop', True),
+            ([{'type': 'response.incomplete', 'response': {'status': 'incomplete', 'output': []}}], 'length', True),
+            ([{'type': 'response.failed', 'response': {'error': {'message': 'boom'}}}], 'error', False),
+            ([{'type': 'response.output_text.delta', 'delta': 'partial'}], 'error', False),
+        )
+        for i, (events, finish, ok) in enumerate(cases):
+            with self.subTest(finish=finish):
+                acct = gw.new_account(tokens(), f'oaiapp_test{i}')
+                handler = Handler()
+                gw.stream_chat(handler, 'gpt-6.2-sol', sse(*events), True, acct)
+                self.assertEqual(handler.frames[-1]['choices'][0]['finish_reason'], finish)
+                self.assertEqual(acct['successes'], 1 if ok else 0)
+                self.assertEqual(acct['failures'], 0 if ok else 1)
+
+
 if __name__ == '__main__':
     unittest.main()
