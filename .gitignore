@@ -1,0 +1,25 @@
+# Local settings, account exports, and service state
+.env
+.env.*
+*.env
+credentials*.json*
+auth.json*
+auths/
+*token*.json*
+*.key
+*.pem
+.siwc-gateway/
+data/
+*.log
+*.log.*
+.backup*/
+*.bak
+*.bak-*
+*.bak.*
+
+# Python local artifacts
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.coverage

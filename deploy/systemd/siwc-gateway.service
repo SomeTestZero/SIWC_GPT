@@ -1,0 +1,13 @@
+[Unit]
+Description=SIWC Gateway
+
+[Service]
+Type=simple
+EnvironmentFile=-%h/.config/siwc/siwc.env
+ExecStart=/usr/bin/python3 %h/siwc-gateway/siwc_gateway.py serve
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+
+[Install]
+WantedBy=default.target

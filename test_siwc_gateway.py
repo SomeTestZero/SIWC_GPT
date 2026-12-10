@@ -1,0 +1,190 @@
+"""Offline gateway contract tests; never use real tokens or upstream services."""
+import base64
+import hashlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+
+import siwc_gateway as gw
+
+
+def jwt(claims):
+    return 'eyJ9.' + base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip('=') + '.test'
+
+
+def tokens(account_id='test-account'):
+    return {'access_token': jwt({'exp': int(gw.now()) + 4000}), 'refresh_token': 'initial-rt',
+            'id_token': jwt({'email': 'test@example.invalid', 'https://api.openai.com/auth': {
+                'chatgpt_account_id': account_id, 'chatgpt_plan_type': 'plus'}}), 'expires_in': 5000}
+
+
+class GatewayTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.store = Path(temp.name) / 'credentials.json'
+        state = {'accounts': [], 'pending_logins': {}, 'rr_index': 0, 'api_key': 'test'}
+        fake = patch.multiple(gw, CRED_PATH=str(self.store), STATE=state, REFRESH_LOCKS={})
+        fake.start()
+        self.addCleanup(fake.stop)
+
+    def test_legacy_state_migrates_without_resetting(self):
+        legacy = {'id': 'acct1', 'tokens': tokens(), 'requests': 20, 'failures': 3}
+        self.store.write_text(json.dumps({'accounts': [legacy], 'api_key': 'unchanged'}))
+        state = gw.load_state()
+        self.assertEqual(state['api_key'], 'unchanged')
+        self.assertEqual(state['accounts'][0]['type'], 'siwc')
+        self.assertEqual(state['accounts'][0]['successes'], 17)
+        self.assertEqual(state['accounts'][0]['tokens'], legacy['tokens'])
+
+    def test_login_and_token_forms_for_both_types(self):
+        for kind in gw.ACCOUNT_TYPES:
+            with self.subTest(kind=kind):
+                codex = kind == 'codex'
+                pending = gw.login_new(kind)
+                url = urlsplit(pending['authorize_url'])
+                q = {k: v[0] for k, v in parse_qs(url.query).items()}
+                redirect = gw.CODEX_REDIRECT_URI if codex else gw.REDIRECT_URI
+                cid = gw.CODEX_CLIENT_ID if codex else 'oaiapp_test'
+                self.assertEqual(url.path, '/oauth/authorize' if codex else '/api/accounts/authorize')
+                self.assertEqual(q['redirect_uri'], redirect)
+                self.assertEqual(q['code_challenge_method'], 'S256')
+                self.assertEqual(q['state'], pending['state'])
+                if codex:
+                    self.assertEqual(q['client_id'], gw.CODEX_CLIENT_ID)
+                    self.assertEqual(q['scope'], 'openid email profile offline_access')
+                    self.assertEqual(q['prompt'], 'login')
+                    self.assertEqual(q['id_token_add_organizations'], 'true')
+                    self.assertEqual(q['codex_cli_simplified_flow'], 'true')
+                    self.assertNotIn('resource', q)
+                else:
+                    self.assertEqual(q['client_id'], 'dynamic_agent_client')
+                    self.assertEqual(q['resource'], gw.RESOURCE)
+                callback = redirect + '?code=mock-code&state=' + q['state']
+                if not codex:
+                    callback += '&client_id=' + cid
+                with patch.object(gw, 'http_req', return_value=(200, {}, json.dumps(tokens()).encode())) as exchange, patch.object(gw, 'fetch_models'):
+                    response = gw.login_submit(callback)
+                    self.assertEqual(response['account']['type'], kind)
+                    self.assertEqual(response['account']['account_id'], 'test-account')
+                    self.assertEqual(response['account']['plan'], 'plus')
+                    self.assertEqual(exchange.call_args.args, ('POST', gw.CODEX_TOKEN_URL if codex else gw.TOKEN_URL))
+                    form = exchange.call_args.kwargs['form']
+                    verifier = form.pop('code_verifier')
+                    expected = {'grant_type': 'authorization_code', 'client_id': cid,
+                                'redirect_uri': redirect, 'code': 'mock-code'}
+                    if not codex:
+                        expected['resource'] = gw.RESOURCE
+                    self.assertEqual(form, expected)
+                    self.assertEqual(q['code_challenge'], gw.b64url(hashlib.sha256(verifier.encode()).digest()))
+                    with self.assertRaisesRegex(gw.ApiError, 'unknown or expired state'):
+                        gw.login_submit(callback)
+                    self.assertEqual(exchange.call_count, 1)
+
+    def test_codex_import_uses_identity_not_shared_client_id(self):
+        with patch.object(gw, 'fetch_models'):
+            for id_ in ('first', 'second'):
+                added = gw.import_account({'type': 'codex', 'id': id_, **tokens(id_)})
+                self.assertEqual(added['account']['models'], ['gpt-6.2-sol'])
+                self.assertEqual(added['account']['models_source'], 'fallback')
+            with self.assertRaisesRegex(gw.ApiError, 'already added'):
+                gw.import_account({'type': 'codex', **tokens('first')})
+            with self.assertRaisesRegex(gw.ApiError, 'ID already exists'):
+                gw.import_account({'type': 'codex', 'id': 'first', **tokens('third')})
+            with self.assertRaisesRegex(gw.ApiError, 'missing chatgpt_account_id'):
+                gw.import_account({'type': 'codex', 'access_token': 'at', 'refresh_token': 'rt'})
+
+    def test_refresh_persists_rotated_token_and_preserves_unrotated(self):
+        codex = gw.new_account(tokens(), gw.CODEX_CLIENT_ID, account_type='codex')
+        siwc = gw.new_account(tokens(), 'oaiapp_test')
+        with patch.object(gw, 'http_req', side_effect=(
+                (200, {}, b'{"access_token":"new-codex-at","refresh_token":"new-codex-rt","expires_in":900}'),
+                (200, {}, b'{"access_token":"new-siwc-at","expires_in":700}'))) as exchange:
+            self.assertTrue(gw.refresh_account(codex, force=True))
+            self.assertTrue(gw.refresh_account(siwc, force=True))
+        for call, url, cid, extra in (
+                (exchange.call_args_list[0], gw.CODEX_TOKEN_URL, gw.CODEX_CLIENT_ID, {'scope': 'openid profile email'}),
+                (exchange.call_args_list[1], gw.TOKEN_URL, 'oaiapp_test', {'resource': gw.RESOURCE})):
+            self.assertEqual(call.args, ('POST', url))
+            self.assertEqual(call.kwargs['form'], {'grant_type': 'refresh_token', 'client_id': cid,
+                                                  'refresh_token': 'initial-rt', **extra})
+        persisted = gw.load_state()['accounts']
+        self.assertEqual(persisted[0]['tokens']['refresh_token'], 'new-codex-rt')
+        self.assertEqual(persisted[0]['account_id'], 'test-account')
+        self.assertEqual(persisted[1]['tokens']['refresh_token'], 'initial-rt')
+        if os.name != 'nt':
+            self.assertEqual(self.store.stat().st_mode & 0o777, 0o600)
+
+    def test_stale_401s_share_one_rotating_refresh(self):
+        a = gw.new_account(tokens(), gw.CODEX_CLIENT_ID, account_type='codex')
+        old = a['tokens']['access_token']
+        with patch.object(gw, 'http_req', return_value=(200, {}, b'{"access_token":"new-at","refresh_token":"new-rt"}')) as exchange:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                self.assertTrue(all(pool.map(lambda _: gw.refresh_account(a, force=True, stale_token=old), range(8))))
+            exchange.assert_called_once()
+
+    def test_codex_empty_catalog_keeps_siwc_fallback(self):
+        siwc = gw.new_account(tokens(), 'oaiapp_test')
+        siwc['models'] = [{'slug': 'gpt-6.2-sol', 'context_window': 256000}]
+        codex = gw.new_account(tokens(), gw.CODEX_CLIENT_ID, account_type='codex')
+        with patch.object(gw, 'http_req', return_value=(200, {}, b'{"models":[]}')) as get:
+            gw.fetch_models(codex)
+            gw.fetch_models(codex)
+            self.assertEqual(get.call_count, 1)
+            self.assertEqual(get.call_args.args, ('GET', gw.CODEX_API + '/models?client_version=0.50.0'))
+            self.assertEqual(get.call_args.kwargs['headers']['chatgpt-account-id'], 'test-account')
+        self.assertEqual(gw.acct_summary(codex)['models_source'], 'siwc')
+        self.assertEqual(gw.aggregate_catalog([codex, siwc])[0]['context_window'], 256000)
+
+    def test_mixed_rotation_and_failover_reuse_sse(self):
+        gw.new_account(tokens(), 'oaiapp_test', acct_id='acct1')
+        gw.new_account(tokens(), gw.CODEX_CLIENT_ID, acct_id='acct3', account_type='codex')
+        event = {'type': 'response.completed', 'response': {'output': [
+            {'type': 'message', 'content': [{'type': 'output_text', 'text': 'ok'}]}]}}
+        calls = []
+
+        def get(req, timeout):
+            calls.append(req)
+            resp = io.BytesIO(b'data: ' + json.dumps(event).encode() + b'\n\n')
+            resp.headers = {}
+            return resp
+
+        model = 'gpt-6.2-sol'
+        payload = {'model': model, 'input': [{'role': 'user', 'content': 'test'}],
+                   'store': False, 'stream': True, 'reasoning_effort': 'low'}
+        with patch.object(gw.urllib.request, 'urlopen', side_effect=get):
+            for expected in ('acct1', 'acct3', 'acct1', 'acct3'):
+                a, resp = gw.open_upstream(payload)
+                self.assertEqual(a['id'], expected)
+                self.assertEqual(gw.aggregate_chat(model, resp)['choices'][0]['message']['content'], 'ok')
+        for n, req in enumerate(calls):
+            codex = n % 2
+            self.assertEqual(req.full_url, (gw.CODEX_API if codex else gw.API_BASE) + '/responses')
+            headers = {k.lower(): v for k, v in req.header_items()}
+            self.assertEqual(headers.get('chatgpt-account-id'), 'test-account' if codex else None)
+            self.assertEqual(headers.get('user-agent'), 'codex_cli_rs/0.50.0' if codex else None)
+            self.assertEqual(headers.get('originator'), 'codex_cli_rs' if codex else None)
+            self.assertEqual(json.loads(req.data)['reasoning'], {'effort': 'low'})
+            self.assertNotIn('reasoning_effort', json.loads(req.data))
+
+        def flaky(req, timeout):
+            if req.full_url.startswith(gw.API_BASE):
+                raise HTTPError(req.full_url, 429, 'rate limited', {'Retry-After': '20'}, io.BytesIO(b'test 429'))
+            return get(req, timeout)
+
+        with patch.object(gw.urllib.request, 'urlopen', side_effect=flaky):
+            a, resp = gw.open_upstream(payload)
+            self.assertEqual(a['id'], 'acct3')
+            resp.close()
+        self.assertGreater(gw.find_account('acct1')['cooldown_until'], gw.now())
+
+
+if __name__ == '__main__':
+    unittest.main()

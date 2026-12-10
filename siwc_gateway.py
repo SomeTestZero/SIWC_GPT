@@ -1,0 +1,1646 @@
+#!/usr/bin/env python3
+"""SIWC Gateway — SIWC and Codex OAuth accounts -> OpenAI-compatible API.
+
+Zero dependencies (Python stdlib only), single file, self-contained.
+Binds to loopback by default. Multi-account round-robin + failover + auto token refresh.
+
+HTTP endpoints (all require "Authorization: Bearer <api_key>" or ?key=<api_key>,
+except /health and the / admin page HTML itself):
+  GET  /                      web admin UI (single page, key entered in browser)
+  GET  /admin/status          rich status for admin UI (accounts/quota/models)
+  POST /accounts/toggle       {"id": "acct1", "enabled": true|false}
+  POST /admin/quota           {"id": "acct1"} best-effort upstream quota probe
+  GET  /v1/models             aggregated per-account model catalog
+  POST /v1/chat/completions   OpenAI chat -> upstream Responses SSE
+  POST /v1/responses          passthrough (forces store:false, stream:true upstream)
+  GET  /login/new[?type=...]  start headless login (siwc default, or codex)
+  POST /login/submit          {"callback_url": "..."} -> exchange code using stored state/type
+  POST /accounts/import       import existing token JSON with optional type (siwc default)
+  POST /accounts/refresh      {"id": "acct1"} force token refresh
+  POST /accounts/remove       {"id": "acct1"}
+  GET  /status                account health / cooldowns (no secrets)
+  GET  /health                liveness probe (no auth)
+
+CLI (on the server):
+  python3 siwc_gateway.py serve            run gateway (default)
+  python3 siwc_gateway.py key              print API key
+  python3 siwc_gateway.py status           account status
+  python3 siwc_gateway.py login-new [--type siwc|codex]  print authorize URL
+  python3 siwc_gateway.py login-submit URL             finish pasted callback
+  python3 siwc_gateway.py import FILE [--id ID] [--type siwc|codex]
+  python3 siwc_gateway.py refresh ID       force refresh
+  python3 siwc_gateway.py remove ID        remove account
+"""
+
+import argparse
+import base64
+import hashlib
+import ipaddress
+import json
+import logging
+import os
+import secrets
+import sys
+import threading
+import time
+import uuid
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from logging.handlers import RotatingFileHandler
+
+BASE_DIR = os.path.expanduser(os.getenv("SIWC_DATA_DIR") or "~/.siwc-gateway")
+CRED_PATH = os.path.join(BASE_DIR, "credentials.json")
+LOG_PATH = os.path.join(BASE_DIR, "gateway.log")
+BIND_HOST = os.getenv("SIWC_HOST") or "127.0.0.1"
+PORT = int(os.getenv("SIWC_PORT") or "8318")
+PROXY_HOST = os.getenv("SIWC_PROXY_HOST") or "127.0.0.1"
+PROXY_PORT = int(os.getenv("SIWC_PROXY_PORT") or "8319")
+AUTH_BASE = "https://auth.openai.com"
+API_BASE = "https://api.openai.com/v1"
+TOKEN_URL = AUTH_BASE + "/api/accounts/oauth/token"
+AUTHORIZE_URL = AUTH_BASE + "/api/accounts/authorize"
+REDIRECT_URI = "http://127.0.0.1:1455/auth/callback"
+RESOURCE = "https://api.openai.com/v1"
+SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+CODEX_TOKEN_URL = AUTH_BASE + "/oauth/token"
+CODEX_AUTHORIZE_URL = AUTH_BASE + "/oauth/authorize"
+CODEX_REDIRECT_URI = "http://localhost:1455/auth/callback"
+CODEX_VERSION = "0.50.0"
+CHATGPT_API = "https://chatgpt.com/backend-api"
+CODEX_API = CHATGPT_API + "/codex"
+CODEX_FALLBACK_MODELS = ({"slug": "gpt-6.2-sol"},)
+ACCOUNT_TYPES = ("siwc", "codex")
+TOKEN_FIELDS = ("access_token", "refresh_token", "id_token", "scope", "expires_in",
+                "token_type", "earliest_refresh_at")
+REFRESH_MARGIN = 300              # refresh access_token 5 min before expiry
+REFRESH_CHECK_EVERY = 60          # background sweep interval (s)
+MODEL_CACHE_TTL = 600             # re-fetch model catalog after 10 min
+# upstream catalog entries carry huge blobs (model_messages/base_instructions);
+# keep only what the gateway needs to serve /v1/models and reports
+MODEL_KEEP = ("slug", "id", "display_name", "description", "context_window",
+              "max_context_window", "supported_reasoning_levels",
+              "default_reasoning_level", "input_modalities", "available_in_plans")
+LOGIN_TTL = 900                   # pending PKCE login lifetime (s)
+UPSTREAM_TIMEOUT = 300            # per-socket-read timeout for inference
+
+log = logging.getLogger("siwc")
+LOCK = threading.RLock()
+REFRESH_LOCKS = {}
+STATE = None
+
+
+def now():
+    return time.time()
+
+
+def b64url(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+# ---------------------------------------------------------------- state
+
+def load_state():
+    if os.path.exists(CRED_PATH):
+        with open(CRED_PATH) as f:
+            st = json.load(f)
+    else:
+        st = {}
+    st.setdefault("api_key", "sk-siwc-" + secrets.token_urlsafe(32))
+    st.setdefault("rr_index", 0)
+    st.setdefault("accounts", [])
+    st.setdefault("pending_logins", {})
+    for a in st["accounts"]:
+        a.setdefault("type", "siwc")
+        a.setdefault("successes", max(0, a.get("requests", 0) - a.get("failures", 0)))
+        refresh_identity(a)
+    return st
+
+
+def save_state():
+    """Atomic write; caller holds LOCK."""
+    tmp = CRED_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(STATE, f, indent=1)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CRED_PATH)
+
+
+def setup_logging():
+    log.setLevel(logging.INFO)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    fh = RotatingFileHandler(LOG_PATH, maxBytes=5_000_000, backupCount=3)
+    fh.setFormatter(fmt)
+    sh = logging.StreamHandler(sys.stdout)
+    sh.setFormatter(fmt)
+    log.addHandler(fh)
+    log.addHandler(sh)
+
+
+# ---------------------------------------------------------------- http helpers
+
+def http_req(method, url, headers=None, form=None, json_body=None, timeout=60):
+    """Return (status, headers, body_bytes). HTTP errors returned, network errors raised."""
+    hdrs = dict(headers or {})
+    data = None
+    if form is not None:
+        data = urllib.parse.urlencode(form).encode()
+        hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+    elif json_body is not None:
+        data = json.dumps(json_body).encode()
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.headers, r.read()
+    except urllib.error.HTTPError as e:
+        with e:
+            return e.code, e.headers, e.read()
+
+
+def err_message(text):
+    try:
+        d = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    e = d.get("error", d)
+    if isinstance(e, dict):
+        return str(e.get("message") or e.get("code") or json.dumps(e)[:300])
+    if isinstance(e, str):
+        return e
+    msg = d.get("message")
+    return msg if isinstance(msg, str) else None
+
+
+def extract_err(ev):
+    if not ev:
+        return "upstream error"
+    e = ev.get("error") or (ev.get("response") or {}).get("error") or ev
+    if isinstance(e, dict):
+        return e.get("message") or json.dumps(e)[:300]
+    return str(e)[:300]
+
+
+def jwt_claims(tok):
+    # Only used for account metadata and expiry, not to authenticate callers.
+    try:
+        p = tok.split(".")[1]
+        p += "=" * (-len(p) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(p))
+        return claims if isinstance(claims, dict) else {}
+    except (AttributeError, IndexError, ValueError):
+        return {}
+
+
+def refresh_identity(a):
+    c = jwt_claims(a["tokens"].get("id_token", ""))
+    auth = c.get("https://api.openai.com/auth")
+    if not isinstance(auth, dict):
+        auth = {}
+    for k, val in (("email", c.get("email") or auth.get("email")),
+                   ("account_id", auth.get("chatgpt_account_id")),
+                   ("plan", auth.get("chatgpt_plan_type") or c.get("chatgpt_plan_type"))):
+        if isinstance(val, str) and val:
+            a[k] = val
+
+
+def token_expiry(t):
+    exp = jwt_claims(t["access_token"]).get("exp")
+    if isinstance(exp, (int, float)) and 0 < exp < 10**12:
+        return exp
+    try:
+        return now() + int(t.get("expires_in") or 3600)
+    except (ValueError, TypeError, OverflowError):
+        return now() + 3600
+
+
+class ApiError(Exception):
+    def __init__(self, code, message, etype="invalid_request_error"):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.etype = etype
+
+
+# ---------------------------------------------------------------- accounts / tokens
+
+def validate_type(account_type):
+    if account_type not in ACCOUNT_TYPES:
+        raise ApiError(400, "type must be siwc or codex")
+    return account_type
+
+
+def upstream_headers(a):
+    with LOCK:
+        headers = {"Authorization": "Bearer " + a["tokens"]["access_token"]}
+        if a["type"] == "codex":
+            headers.update({"chatgpt-account-id": a["account_id"], "originator": "codex_cli_rs",
+                            "User-Agent": "codex_cli_rs/" + CODEX_VERSION})
+        return headers
+
+
+def find_account(acct_id):
+    with LOCK:
+        for a in STATE["accounts"]:
+            if a["id"] == acct_id:
+                return a
+    raise ApiError(404, f"account not found: {acct_id}")
+
+
+def acct_summary(a):
+    with LOCK:
+        models, source = account_catalog(a, STATE["accounts"])
+        return {
+            "id": a["id"],
+            "type": a["type"],
+            "email": a.get("email"),
+            "plan": a.get("plan"),
+            "account_id": a.get("account_id"),
+            "status": a.get("status", "ok"),
+            "cooldown_until": a.get("cooldown_until", 0),
+            "expires_at": a.get("expires_at", 0),
+            "expires_in_sec": int(a.get("expires_at", 0) - now()),
+            "last_refresh": a.get("last_refresh"),
+            "last_error": a.get("last_error", ""),
+            "models_count": len(models),
+            "models_source": source,
+            "models": [m.get("slug") or m.get("id") for m in models],
+            "requests": a.get("requests", 0),
+            "successes": a.get("successes", 0),
+            "failures": a.get("failures", 0),
+        }
+
+
+def set_cooldown(a, secs, err):
+    with LOCK:
+        a["cooldown_until"] = now() + secs
+        a["last_error"] = err[:500]
+        a["failures"] = a.get("failures", 0) + 1
+        save_state()
+    log.warning("account %s cooldown %ss: %s", a["id"], secs, err[:200])
+
+
+def note_success(a):
+    with LOCK:
+        a["successes"] = a.get("successes", 0) + 1
+        save_state()
+
+
+def note_failure(a):
+    with LOCK:
+        a["failures"] = a.get("failures", 0) + 1
+        save_state()
+
+
+LIMIT_PREFIXES = ("x-ratelimit", "x-quota", "x-credits", "x-usage", "x-oai-quota")
+
+
+def capture_limits(a, headers):
+    """Passively record any real rate-limit/quota headers upstream sends."""
+    try:
+        h = {k.lower(): v for k, v in headers.items()
+             if k.lower().startswith(LIMIT_PREFIXES) or k.lower() == "retry-after"}
+    except Exception:
+        return
+    if h:
+        with LOCK:
+            a["rate_limits"] = {"headers": h, "at": now()}
+            save_state()
+
+
+def refresh_account(a, force=False, stale_token=None):
+    """Serialize refreshes per account; don't reuse a rotated refresh_token."""
+    with LOCK:
+        refresh_lock = REFRESH_LOCKS.setdefault(a["id"], threading.Lock())
+        last_refresh = a.get("last_refresh")
+    with refresh_lock:
+        with LOCK:
+            if a.get("status") == "disabled":
+                return False
+            ttl = a.get("expires_at", 0) - now()
+            if ttl > 0 and (last_refresh != a.get("last_refresh") or
+                            (stale_token is not None and stale_token != a["tokens"]["access_token"]) or
+                            (not force and ttl > REFRESH_MARGIN)):
+                return True
+        return exchange_refresh(a)
+
+
+def exchange_refresh(a):
+    with LOCK:
+        rt = a["tokens"].get("refresh_token")
+        codex = a["type"] == "codex"
+        cid = CODEX_CLIENT_ID if codex else a.get("client_id")
+        if not rt or not cid:
+            a["status"] = "disabled"
+            a["last_error"] = "missing refresh_token/client_id"
+            save_state()
+            return False
+    form = {"grant_type": "refresh_token", "client_id": cid, "refresh_token": rt}
+    if codex:
+        url = CODEX_TOKEN_URL
+        form["scope"] = "openid profile email"
+    else:
+        url = TOKEN_URL
+        form["resource"] = RESOURCE
+    try:
+        status, _, body = http_req("POST", url, form=form)
+    except Exception as e:
+        with LOCK:
+            a["last_error"] = f"refresh network: {e}"
+            save_state()
+        log.warning("refresh %s network error: %s", a["id"], e)
+        return False
+    text = body.decode("utf-8", "replace")
+    if status == 200:
+        try:
+            t = json.loads(text)
+        except ValueError:
+            t = {}
+        if not isinstance(t, dict) or not isinstance(t.get("access_token"), str) or not t["access_token"]:
+            with LOCK:
+                a["last_error"] = "refresh 200 but no access_token"
+                save_state()
+            return False
+        expires_at = token_expiry(t)
+        with LOCK:
+            a["tokens"].update({k: t[k] for k in TOKEN_FIELDS if t.get(k)})
+            a["expires_at"] = expires_at
+            a["last_refresh"] = now()
+            a["last_error"] = ""
+            refresh_identity(a)
+            save_state()
+        rotated = bool(t.get("refresh_token")) and t.get("refresh_token") != rt
+        log.info("refreshed %s (%s, expires_in=%ss, refresh_token=%s)",
+                 a["id"], a["type"], t.get("expires_in"), "rotated" if rotated else "kept")
+        return True
+    msg = err_message(text) or text[:200]
+    with LOCK:
+        a["last_error"] = f"refresh {status}: {msg}"[:500]
+        if "invalid_grant" in text:
+            a["status"] = "disabled"
+        save_state()
+    log.warning("refresh %s failed: %s %s", a["id"], status, msg[:200])
+    return False
+
+
+def ensure_fresh(a):
+    """True if account currently has a usable access_token (refreshing if near expiry)."""
+    if a.get("status") == "disabled":
+        return False
+    if a.get("expires_at", 0) - now() > REFRESH_MARGIN:
+        return True
+    refresh_account(a)
+    return a.get("status") != "disabled" and a.get("expires_at", 0) > now()
+
+
+def fetch_models(a, force=False):
+    """Fetch + cache a nonempty upstream catalog. Throttle Codex fallback retries."""
+    if a["type"] == "codex":
+        url = CODEX_API + "/models?client_version=" + CODEX_VERSION
+        with LOCK:
+            if not force and now() - a.get("models_checked_at", 0) < MODEL_CACHE_TTL:
+                return a.get("models")
+            a["models_checked_at"] = now()
+            save_state()
+    else:
+        url = API_BASE + "/models"
+    for attempt in (1, 2):
+        if not ensure_fresh(a):
+            return a.get("models")
+        headers = upstream_headers(a)
+        try:
+            status, hdrs, body = http_req("GET", url, headers=headers, timeout=15)
+        except Exception as e:
+            log.warning("models fetch %s error: %s", a["id"], e)
+            return a.get("models")
+        if status == 200:
+            try:
+                d = json.loads(body)
+            except ValueError:
+                return a.get("models")
+            raw = (d.get("models") or d.get("data") or []) if isinstance(d, dict) else []
+            models = [{k: m[k] for k in MODEL_KEEP if k in m}
+                      for m in raw if isinstance(m, dict) and (m.get("slug") or m.get("id"))]
+            capture_limits(a, hdrs)
+            if models:
+                with LOCK:
+                    a["models"] = models
+                    a["models_fetched_at"] = now()
+                    save_state()
+                log.info("models %s: %d entries", a["id"], len(models))
+                return models
+            log.info("models %s: empty upstream catalog; retaining cache/fallback", a["id"])
+            return a.get("models")
+        if status == 401 and attempt == 1:
+            if refresh_account(a, force=True, stale_token=headers["Authorization"][7:]):
+                continue
+        with LOCK:
+            a["last_error"] = f"models {status}: {err_message(body.decode('utf-8', 'replace')) or ''}"[:500]
+            save_state()
+        log.warning("models fetch %s: %s", a["id"], status)
+        return a.get("models")
+    return a.get("models")
+
+
+QUOTA_PROBES = (API_BASE + "/me", CHATGPT_API + "/accounts")
+
+
+def probe_quota(a):
+    """Best-effort usage probe; never infer a quota from local counters."""
+    if not ensure_fresh(a):
+        raise ApiError(503, f"{a['id']}: token unusable ({a.get('last_error', '')})")
+    codex = a["type"] == "codex"
+    urls = (CHATGPT_API + "/wham/usage",) if codex else QUOTA_PROBES
+    out = {"checked_at": now(), "available": False, "sources": {}}
+    for u in urls:
+        try:
+            st, _, body = http_req("GET", u, timeout=15, headers=upstream_headers(a))
+        except Exception as e:
+            out["sources"][u] = {"error": str(e)[:150]}
+            continue
+        if st == 200:
+            try:
+                data = json.loads(body)
+                if codex:
+                    data = data.get("rate_limit") if isinstance(data, dict) else None
+            except ValueError:
+                data = None
+            out["sources"][u] = {"status": st, "data": data}
+            out["available"] |= bool(data)
+        else:
+            text = body[:2000].decode("utf-8", "replace")
+            out["sources"][u] = {"status": st, "error": err_message(text) or text[:150]}
+    with LOCK:
+        a["quota"] = out
+        save_state()
+    log.info("quota probe %s: available=%s", a["id"], out["available"])
+    return out
+
+
+def new_account(t, client_id, device=None, acct_id=None, *, account_type="siwc"):
+    if not isinstance(t, dict) or any(not isinstance(t.get(k), str) or not t[k]
+                                      for k in ("access_token", "refresh_token")):
+        raise ApiError(400, "tokens.access_token and tokens.refresh_token required")
+    if not isinstance(client_id, str) or not client_id:
+        raise ApiError(400, "client_id (oaiapp_...) required for SIWC")
+    if acct_id is not None and (not isinstance(acct_id, str) or not acct_id.strip()):
+        raise ApiError(400, "id must be a non-empty string")
+    a = {
+        "type": account_type,
+        "client_id": client_id,
+        "tokens": {k: t[k] for k in TOKEN_FIELDS if k in t},
+        "expires_at": token_expiry(t),
+        "status": "ok",
+        "cooldown_until": 0,
+        "last_error": "",
+        "last_refresh": now(),
+        "models": [],
+        "models_fetched_at": 0,
+        "requests": 0,
+        "successes": 0,
+        "failures": 0,
+    }
+    refresh_identity(a)
+    if account_type == "codex":
+        if not a.get("account_id"):
+            raise ApiError(400, "Codex id_token missing chatgpt_account_id")
+        unique_key = "account_id"  # Codex accounts share the same OAuth client ID.
+    else:
+        a["device"] = device or str(uuid.uuid4())
+        unique_key = "client_id"
+    with LOCK:
+        ids = {x["id"] for x in STATE["accounts"]}
+        if acct_id in ids:
+            raise ApiError(409, f"account ID already exists: {acct_id}")
+        for x in STATE["accounts"]:
+            if x["type"] == account_type and x.get(unique_key) == a[unique_key]:
+                raise ApiError(409, f"account already added: {x['id']}")
+        if acct_id is None:
+            n = 1
+            while f"acct{n}" in ids:
+                n += 1
+            acct_id = f"acct{n}"
+        a["id"] = acct_id
+        STATE["accounts"].append(a)
+        save_state()
+    log.info("account added: %s (%s)", acct_id, account_type)
+    return a
+
+
+def import_account(body):
+    t = body.get("tokens") if isinstance(body.get("tokens"), dict) else body
+    account_type = validate_type(body.get("type", t.get("type", "siwc")))
+    cid = CODEX_CLIENT_ID if account_type == "codex" else body.get("client_id") or t.get("client_id")
+    a = new_account(t, cid, body.get("device"), body.get("id"), account_type=account_type)
+    fetch_models(a)
+    return {"ok": True, "account": acct_summary(a)}
+
+
+# ---------------------------------------------------------------- headless login
+
+def login_new(account_type="siwc"):
+    validate_type(account_type)
+    verifier = b64url(secrets.token_bytes(32))
+    challenge = b64url(hashlib.sha256(verifier.encode()).digest())
+    state = b64url(secrets.token_bytes(16))
+    params = {"response_type": "code", "state": state, "code_challenge": challenge,
+              "code_challenge_method": "S256"}
+    device = None
+    if account_type == "codex":
+        authorize, redirect = CODEX_AUTHORIZE_URL, CODEX_REDIRECT_URI
+        params.update(client_id=CODEX_CLIENT_ID, scope="openid email profile offline_access",
+                      prompt="login", id_token_add_organizations="true", codex_cli_simplified_flow="true")
+    else:
+        authorize, redirect = AUTHORIZE_URL, REDIRECT_URI
+        device = str(uuid.uuid4())
+        params.update(client_id="dynamic_agent_client", agent_name_hint="pi",
+                      ext_agent_host_id="urn:uuid:" + device, resource=RESOURCE,
+                      scope=SCOPE, nonce=b64url(secrets.token_bytes(16)))
+    params["redirect_uri"] = redirect
+    url = authorize + "?" + urllib.parse.urlencode(params)
+    with LOCK:
+        pend = STATE["pending_logins"]
+        for s in [s for s, v in pend.items() if now() - v.get("created_at", 0) > LOGIN_TTL]:
+            pend.pop(s, None)
+        pend[state] = {"type": account_type, "verifier": verifier, "device": device, "created_at": now()}
+        save_state()
+    return {
+        "authorize_url": url, "type": account_type, "redirect_uri": redirect,
+        "state": state, "device": device,
+        "instructions": (f"Open authorize_url in a browser on your machine. After consent the browser "
+                         f"jumps to {redirect}?... — it need not load. Copy the full address-bar URL "
+                         'and POST it as {"callback_url": "..."} to /login/submit (within 15 min).'),
+    }
+
+
+def login_submit(callback_url):
+    if not isinstance(callback_url, str) or not callback_url.strip():
+        raise ApiError(400, "callback_url required")
+    try:
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(callback_url.strip()).query)
+    except ValueError:
+        raise ApiError(400, "invalid callback_url") from None
+    code = (q.get("code") or [None])[0]
+    state = (q.get("state") or [None])[0]
+    if not code or not state:
+        raise ApiError(400, "callback_url must contain code and state query params")
+    with LOCK:
+        pend = STATE["pending_logins"]
+        pending = pend.get(state)
+        if not pending or now() - pending.get("created_at", 0) > LOGIN_TTL:
+            raise ApiError(400, "unknown or expired state; start again with /login/new")
+        # The stored PKCE state binds the callback to its flow, not a caller-supplied type.
+        account_type = pending.get("type", "siwc")
+        codex = account_type == "codex"
+        cid = CODEX_CLIENT_ID if codex else (q.get("client_id") or [None])[0]
+        if not cid:
+            raise ApiError(400, "callback_url missing issued client_id (oaiapp_...)")
+        pend.pop(state)
+        save_state()
+    form = {"grant_type": "authorization_code", "client_id": cid, "code": code,
+            "code_verifier": pending["verifier"], "redirect_uri": CODEX_REDIRECT_URI if codex else REDIRECT_URI}
+    if not codex:
+        form["resource"] = RESOURCE
+    try:
+        status, _, body = http_req("POST", CODEX_TOKEN_URL if codex else TOKEN_URL, form=form)
+    except (OSError, urllib.error.URLError) as e:
+        raise ApiError(502, f"token endpoint unreachable: {e}") from None
+    if status != 200:
+        raise ApiError(502, f"token exchange failed ({status}); start again with /login/new")
+    try:
+        t = json.loads(body)
+    except ValueError:
+        raise ApiError(502, "invalid token endpoint response") from None
+    a = new_account(t, cid, pending.get("device"), account_type=account_type)
+    fetch_models(a)
+    return {"ok": True, "account": acct_summary(a)}
+
+
+# ---------------------------------------------------------------- upstream inference
+
+def sse_events(resp):
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            return
+        try:
+            yield json.loads(data)
+        except ValueError:
+            pass
+
+
+def open_upstream(payload):
+    """Round-robin pick + failover. Returns (account, streaming HTTPResponse)."""
+    with LOCK:
+        full = list(STATE["accounts"])
+        if not full:
+            raise ApiError(503, "no accounts configured; use /login/new or /accounts/import",
+                           "no_accounts")
+        i = STATE.get("rr_index", 0) % len(full)
+        STATE["rr_index"] = (i + 1) % len(full)
+        order = [full[(i + k) % len(full)] for k in range(len(full))]
+    if "reasoning_effort" in payload:
+        payload = dict(payload)
+        effort = payload.pop("reasoning_effort")
+        if effort:
+            reasoning = payload.get("reasoning")
+            payload["reasoning"] = dict(reasoning if isinstance(reasoning, dict) else {}, effort=effort)
+    last_err = "no usable accounts (all disabled or cooling down)"
+    tried = 0
+    for a in order:
+        if a.get("status") == "disabled" or a.get("cooldown_until", 0) > now():
+            continue
+        tried += 1
+        for attempt in (1, 2):
+            if not ensure_fresh(a):
+                last_err = f"{a['id']}: token unusable ({a.get('last_error', '')})"
+                break
+            headers = upstream_headers(a)
+            headers.update({"Content-Type": "application/json", "Accept": "text/event-stream"})
+            base = CODEX_API if a["type"] == "codex" else API_BASE
+            try:
+                req = urllib.request.Request(base + "/responses", data=json.dumps(payload).encode(),
+                                             headers=headers, method="POST")
+                resp = urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT)
+                with LOCK:
+                    a["requests"] = a.get("requests", 0) + 1
+                    save_state()
+                capture_limits(a, resp.headers)
+                return a, resp
+            except urllib.error.HTTPError as e:
+                with e:
+                    body = e.read().decode("utf-8", "replace")
+                code = e.code
+                msg = err_message(body) or body[:300]
+                log.warning("upstream %s on %s (model=%s): %s",
+                            code, a["id"], payload.get("model"), msg[:300])
+                if code == 401 and attempt == 1:
+                    refresh_account(a, force=True, stale_token=headers["Authorization"][7:])
+                    if a.get("status") != "disabled":
+                        continue
+                    last_err = f"{a['id']}: 401, refresh failed"
+                    break
+                if code == 429:
+                    ra = e.headers.get("Retry-After")
+                    secs = int(ra) if ra and ra.isdigit() else 60
+                    set_cooldown(a, secs, f"429: {msg}")
+                elif code == 403:
+                    set_cooldown(a, 120, f"403: {msg}")
+                elif code == 400 and any(w in body.lower() for w in
+                                         ("quota", "insufficient", "billing", "credit")):
+                    set_cooldown(a, 600, f"400 quota: {msg}")
+                elif code == 400:
+                    with LOCK:
+                        a["last_error"] = f"400: {msg}"[:500]
+                        a["failures"] = a.get("failures", 0) + 1
+                        save_state()
+                    raise ApiError(code, msg, "upstream_error")
+                elif code >= 500:
+                    set_cooldown(a, 30, f"{code}: {msg}")
+                else:
+                    set_cooldown(a, 60, f"{code}: {msg}")
+                last_err = f"{a['id']}: {code} {msg}"
+                break
+            except (urllib.error.URLError, OSError, TimeoutError) as e:
+                set_cooldown(a, 15, f"network: {e}")
+                last_err = f"{a['id']}: network {e}"
+                break
+    raise ApiError(502 if tried else 503, last_err, "upstream_error")
+
+
+def map_usage(u):
+    if not u:
+        return None
+    out = {"prompt_tokens": u.get("input_tokens", 0),
+           "completion_tokens": u.get("output_tokens", 0),
+           "total_tokens": u.get("total_tokens", 0)}
+    od = u.get("output_tokens_details") or {}
+    if od.get("reasoning_tokens") is not None:
+        out["completion_tokens_details"] = {"reasoning_tokens": od["reasoning_tokens"]}
+    idd = u.get("input_tokens_details") or {}
+    if idd.get("cached_tokens") is not None:
+        out["prompt_tokens_details"] = {"cached_tokens": idd["cached_tokens"]}
+    return out
+
+
+# ---------------------------------------------------------------- chat translation
+
+def messages_to_items(messages):
+    items = []
+    for m in messages:
+        role = m.get("role")
+        content = m.get("content")
+        if role in ("tool", "function"):
+            out = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+            items.append({"type": "function_call_output",
+                          "call_id": m.get("tool_call_id") or m.get("name"),
+                          "output": out})
+            continue
+        if role == "assistant" and m.get("tool_calls"):
+            if content:
+                items.append({"role": "assistant",
+                              "content": content if isinstance(content, str) else "".join(
+                                  p.get("text", "") for p in content if isinstance(p, dict))})
+            for tc in m["tool_calls"]:
+                fn = tc.get("function", {})
+                items.append({"type": "function_call",
+                              "call_id": tc.get("id"),
+                              "name": fn.get("name"),
+                              "arguments": fn.get("arguments", "")})
+            continue
+        if isinstance(content, list):
+            parts = []
+            for p in content:
+                if not isinstance(p, dict):
+                    continue
+                t = p.get("type")
+                if t == "text":
+                    parts.append({"type": "input_text", "text": p.get("text", "")})
+                elif t == "image_url":
+                    parts.append({"type": "input_image",
+                                  "image_url": (p.get("image_url") or {}).get("url", "")})
+            items.append({"role": role, "content": parts})
+        else:
+            items.append({"role": role, "content": content or ""})
+    return items
+
+
+def convert_tools(tools):
+    out = []
+    for t in tools:
+        if isinstance(t, dict) and t.get("type") == "function" and "function" in t:
+            f = t["function"]
+            item = {"type": "function", "name": f.get("name"),
+                    "description": f.get("description", ""),
+                    "parameters": f.get("parameters") or {"type": "object", "properties": {}}}
+            if "strict" in f:
+                item["strict"] = f["strict"]
+            out.append(item)
+        else:
+            out.append(t)
+    return out
+
+
+def convert_tool_choice(tc):
+    if isinstance(tc, dict) and tc.get("type") == "function" and "function" in tc:
+        return {"type": "function", "name": tc["function"].get("name")}
+    return tc
+
+
+def finalize_from_response(model, ro):
+    text, tool_calls, reasoning = [], [], []
+    for item in ro.get("output", []):
+        t = item.get("type")
+        if t == "message":
+            for c in item.get("content", []):
+                if c.get("type") == "output_text" and c.get("text"):
+                    text.append(c["text"])
+        elif t == "function_call":
+            tool_calls.append({"id": item.get("call_id") or item.get("id"),
+                               "type": "function",
+                               "function": {"name": item.get("name", ""),
+                                            "arguments": item.get("arguments", "")}})
+        elif t == "reasoning":
+            for s in item.get("summary", []) or []:
+                if s.get("text"):
+                    reasoning.append(s["text"])
+    msg = {"role": "assistant", "content": "".join(text) if text else None}
+    if tool_calls:
+        msg["tool_calls"] = tool_calls
+    if reasoning:
+        msg["reasoning_content"] = "\n\n".join(reasoning)
+    finish = "tool_calls" if tool_calls else "stop"
+    if ro.get("status") == "incomplete":
+        finish = "length"
+    out = {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion",
+           "created": int(ro.get("created_at") or now()), "model": model,
+           "choices": [{"index": 0, "message": msg, "finish_reason": finish}]}
+    u = map_usage(ro.get("usage"))
+    if u:
+        out["usage"] = u
+    return out
+
+
+def aggregate_chat(model, resp):
+    """Non-stream client: consume upstream SSE, build one OpenAI chat.completion."""
+    text, reasoning, fc = [], [], {}
+    completed = failed = None
+    try:
+        for ev in sse_events(resp):
+            t = ev.get("type", "")
+            if t == "response.output_text.delta":
+                text.append(ev.get("delta", ""))
+            elif t == "response.reasoning_summary_text.delta":
+                reasoning.append(ev.get("delta", ""))
+            elif t == "response.output_item.done":
+                it = ev.get("item", {})
+                if it.get("type") == "function_call":
+                    fc[it.get("id")] = it
+            elif t in ("response.completed", "response.incomplete"):
+                completed = ev.get("response", {})
+            elif t in ("response.failed", "error"):
+                failed = ev
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    if completed is not None:
+        return finalize_from_response(model, completed)
+    if failed is not None:
+        raise ApiError(502, extract_err(failed), "upstream_error")
+    if text or fc:
+        msg = {"role": "assistant", "content": "".join(text) or None}
+        if fc:
+            msg["tool_calls"] = [{"id": it.get("call_id") or i, "type": "function",
+                                  "function": {"name": it.get("name", ""),
+                                               "arguments": it.get("arguments", "")}}
+                                 for i, it in fc.items()]
+        if reasoning:
+            msg["reasoning_content"] = "".join(reasoning)
+        return {"id": "chatcmpl-" + uuid.uuid4().hex, "object": "chat.completion",
+                "created": int(now()), "model": model,
+                "choices": [{"index": 0, "message": msg,
+                             "finish_reason": "tool_calls" if fc else "stop"}]}
+    raise ApiError(502, "upstream stream ended without response.completed", "upstream_error")
+
+
+def stream_chat(handler, model, resp, include_usage, acct=None):
+    """Stream client: translate upstream SSE into OpenAI chat.completion.chunk SSE."""
+    cid = "chatcmpl-" + uuid.uuid4().hex
+    created = int(now())
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+    handler.close_connection = True
+
+    def chunk(delta, finish=None, usage=None):
+        c = {"id": cid, "object": "chat.completion.chunk", "created": created,
+             "model": model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+        if usage is not None:
+            c["usage"] = usage
+        handler.sse_write(c)
+
+    chunk({"role": "assistant", "content": ""})
+    tc_index, tc_args_seen = {}, {}
+    completed = failed = None
+    try:
+        for ev in sse_events(resp):
+            t = ev.get("type", "")
+            if t == "response.output_text.delta":
+                if ev.get("delta"):
+                    chunk({"content": ev["delta"]})
+            elif t == "response.reasoning_summary_text.delta":
+                if ev.get("delta"):
+                    chunk({"reasoning_content": ev["delta"]})
+            elif t == "response.output_item.added":
+                it = ev.get("item", {})
+                if it.get("type") == "function_call":
+                    iid = it.get("id")
+                    idx = len(tc_index)
+                    tc_index[iid] = idx
+                    tc_args_seen[iid] = False
+                    chunk({"tool_calls": [{"index": idx, "id": it.get("call_id") or iid,
+                                           "type": "function",
+                                           "function": {"name": it.get("name", ""),
+                                                        "arguments": ""}}]})
+            elif t == "response.function_call_arguments.delta":
+                iid = ev.get("item_id")
+                if iid in tc_index and ev.get("delta"):
+                    tc_args_seen[iid] = True
+                    chunk({"tool_calls": [{"index": tc_index[iid],
+                                           "function": {"arguments": ev["delta"]}}]})
+            elif t == "response.output_item.done":
+                it = ev.get("item", {})
+                if it.get("type") == "function_call":
+                    iid = it.get("id")
+                    if iid not in tc_index:
+                        idx = len(tc_index)
+                        tc_index[iid] = idx
+                        chunk({"tool_calls": [{"index": idx, "id": it.get("call_id") or iid,
+                                               "type": "function",
+                                               "function": {"name": it.get("name", ""),
+                                                            "arguments": it.get("arguments", "")}}]})
+                    elif not tc_args_seen.get(iid) and it.get("arguments"):
+                        chunk({"tool_calls": [{"index": tc_index[iid],
+                                               "function": {"arguments": it["arguments"]}}]})
+            elif t in ("response.completed", "response.incomplete"):
+                completed = ev.get("response", {})
+            elif t in ("response.failed", "error"):
+                failed = ev
+    except (OSError, urllib.error.URLError) as e:
+        log.warning("upstream stream read error: %s", e)
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    if failed is not None and completed is None:
+        log.error("upstream failed mid-stream: %s", extract_err(failed))
+        if acct is not None:
+            note_failure(acct)
+    elif acct is not None:
+        note_success(acct)
+    usage = map_usage((completed or {}).get("usage"))
+    chunk({}, finish="tool_calls" if tc_index else "stop")
+    if include_usage and usage:
+        handler.sse_write({"id": cid, "object": "chat.completion.chunk", "created": created,
+                           "model": model, "choices": [], "usage": usage})
+    handler.wfile.write(b"data: [DONE]\n\n")
+    handler.wfile.flush()
+
+
+# ---------------------------------------------------------------- admin UI
+
+ADMIN_HTML = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SIWC 网关管理</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1220;--surface:#131e30;--line:#283952;--ink:#e4edf9;--muted:#a0b1c8;--blue:#80bcff;--green:#80e4ae;--red:#ffabab}
+*{box-sizing:border-box}
+body{font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);margin:0 auto;padding:clamp(14px,3vw,34px);max-width:1220px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(24px,4vw,36px);letter-spacing:-.03em}h2{font-size:18px}h3{font-size:16px}
+.hero,.card{border:1px solid var(--line);border-radius:14px;padding:16px;background:var(--surface);min-width:0}
+.hero{background:linear-gradient(115deg,#142e50,#201c38);padding:clamp(16px,4vw,30px);margin-bottom:12px}
+.kicker{color:var(--blue);font-size:11px;letter-spacing:.14em;font-weight:700}.meta{margin-top:6px}
+.section-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:24px 0 10px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.grow{flex:1;min-width:0}.stack>*+*{margin-top:10px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,335px),1fr));gap:12px}
+.overview{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:8px 0}.overview:empty{display:none}
+.tile{padding:10px 14px}.tile b{display:block;font-size:21px}
+.account{border-top:3px solid #528ded}.account[data-type="codex"]{border-top-color:#a68af5}
+.identity h3,.identity p,.facts dd{overflow-wrap:anywhere}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:#283750;color:#c5d3e5;white-space:nowrap}
+.siwc{background:#183b63;color:#a5d2ff}.codex{background:#392c60;color:#dcc9ff}.plan{background:#203d46;color:#a5e1df}
+.ok{background:#193c31;color:var(--green)}.cool{background:#43371c;color:#ffda8f}.expired{background:#482734;color:var(--red)}
+.facts{display:grid;grid-template-columns:minmax(85px,auto) minmax(0,1fr);gap:5px 10px;margin:0;font-size:13px}
+.facts dt{color:var(--muted)}.facts dd{margin:0}.mono,code,textarea{font-family:ui-monospace,Consolas,monospace}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));background:#0e1728;border-radius:9px;padding:8px;text-align:center}
+.stats b{display:block;font-size:16px;color:var(--ink);overflow-wrap:anywhere}
+button,.button{background:#2d60a9;color:#fff;border:1px solid transparent;border-radius:8px;padding:6px 11px;cursor:pointer;font:inherit;text-decoration:none}
+button:hover,.button:hover{background:#3877ca}button:disabled{opacity:.55;cursor:wait}
+button.ghost,.button.ghost{background:#22334c}button.ghost:hover,.button.ghost:hover{background:#304969}
+button.danger{background:transparent;border-color:#654252;color:var(--red)}button.danger:hover{background:#482734}
+input,textarea,select{background:#0b1424;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:7px 9px;font:inherit;max-width:100%}
+textarea{display:block;width:100%;resize:vertical}#key{flex:1;min-width:min(100%,220px)}
+:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.kv{color:var(--muted);font-size:12px}.err{color:var(--red);font-size:12px;overflow-wrap:anywhere}
+.msg{font-size:13px;overflow-wrap:anywhere}.msg.good{color:var(--green)}.msg.bad{color:var(--red)}#msg:not(:empty){margin:8px 0}
+.quota{border-top:1px solid var(--line);padding-top:8px}.quota summary{cursor:pointer}
+pre{background:#0b1424;padding:8px;border-radius:6px;overflow:auto;font-size:12px;max-height:220px}
+.table-card{overflow:auto;padding:0}table{border-collapse:collapse;width:100%;font-size:13px}
+td,th{padding:8px 12px;text-align:left}th{color:var(--muted);background:#17253b}tbody tr+tr{border-top:1px solid var(--line)}
+code{background:#0b1424;padding:2px 5px;border-radius:4px;font-size:12px}
+@media(max-width:500px){.identity{flex-basis:100%}.tile{padding:8px 10px}}
+</style>
+</head>
+<body>
+<header class="hero">
+  <p class="kicker">TAILSCALE · API GATEWAY</p>
+  <h1>SIWC 网关管理</h1>
+  <p class="kv meta" id="meta">SIWC / Codex OAuth · OpenAI 兼容 API</p>
+</header>
+<div id="keybar" class="card row">
+  <label for="key" class="kv">API Key</label>
+  <input id="key" type="password" autocomplete="off" placeholder="服务器上用 key 命令查询">
+  <button onclick="saveKey()">保存</button>
+  <button class="ghost" onclick="load()">刷新</button>
+  <label class="kv"><input type="checkbox" id="auto" checked> 自动刷新 · 10s</label>
+  <span id="keystat" class="kv" role="status"></span>
+</div>
+<div id="msg" class="msg" role="status"></div>
+<div class="section-head"><h2>账号池</h2><span class="kv">轮换 · 自动续期</span></div>
+<div id="overview" class="overview"></div>
+<div id="accounts" class="grid"><p class="card kv">鉴权后查看账号。</p></div>
+<div class="section-head"><h2>添加账号</h2><span class="kv">浏览器授权 · 15 分钟有效</span></div>
+<div class="card stack">
+  <div class="row">
+    <label for="acct-type">账号类型</label>
+    <select id="acct-type" onchange="setLoginType()"><option value="siwc">SIWC</option><option value="codex">Codex OAuth</option></select>
+    <button id="login-new" onclick="loginNew()">① 生成授权链接</button>
+  </div>
+  <p class="kv" id="loginhint"></p>
+  <div id="authurl" class="stack" hidden>
+    <textarea id="aurl" rows="2" aria-label="授权链接" readonly></textarea>
+    <div class="row">
+      <a id="open-auth" class="button ghost" target="_blank" rel="noopener noreferrer">打开授权页</a>
+      <button class="ghost" onclick="copyUrl()">复制授权链接</button>
+    </div>
+  </div>
+  <textarea id="cburl" rows="2" aria-label="完整回调地址" autocomplete="off" spellcheck="false"></textarea>
+  <div class="row"><button id="login-submit" onclick="loginSubmit()">③ 提交回调入库</button><span id="loginmsg" class="msg" role="status"></span></div>
+</div>
+<div class="section-head"><h2>模型目录</h2><span class="kv">可用账号的缓存目录 · 去重</span></div>
+<div class="card table-card"><table id="models">
+  <thead><tr><th>模型</th><th>名称</th><th>上下文</th><th>最大</th><th>推理档位</th><th>套餐</th></tr></thead>
+  <tbody id="modelrows"><tr><td colspan="6" class="kv">鉴权后查看模型。</td></tr></tbody>
+</table></div>
+<div class="section-head"><h2>常驻代理</h2><span class="kv">免 SSH 隧道</span></div>
+<div class="card kv" id="proxyinfo">可选服务，默认仅本机可用。</div>
+<script>
+const $=id=>document.getElementById(id);
+const params=new URLSearchParams(location.search);
+let KEY=params.get("key")||localStorage.getItem("siwc_key")||"";
+let DATA=null,OFF=0,REV=0;
+const BUSY=new Set();
+if(KEY){$("key").value=KEY;localStorage.setItem("siwc_key",KEY);}
+if(params.has("key")){params.delete("key");history.replaceState(null,"",location.pathname+(params.size?"?"+params:"")+location.hash);}
+$("key").addEventListener("keydown",e=>{if(e.key==="Enter")saveKey();});
+function saveKey(){
+  const key=$("key").value.trim();
+  if(KEY!==key){KEY=key;localStorage.setItem("siwc_key",KEY);clearData();setLoginType();msg("");}
+  load();
+}
+function esc(s){return String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+async function api(path,method="GET",body){
+  if(!KEY)throw new Error("请先输入 API Key");
+  const opt={method,cache:"no-store",headers:{Authorization:"Bearer "+KEY}};
+  if(body!==undefined){opt.headers["Content-Type"]="application/json";opt.body=JSON.stringify(body);}
+  const r=await fetch(path,opt),d=await r.json().catch(()=>({}));
+  if(!r.ok)throw Object.assign(new Error(d.error?.message||("HTTP "+r.status)),{status:r.status});
+  return d;
+}
+function msg(t,good,id="msg"){$(id).textContent=t;$(id).className="msg "+(good?"good":"bad");}
+function fmtDur(s){
+  s=Math.max(0,Math.ceil(s));const d=Math.floor(s/86400),h=Math.floor(s/3600)%24,m=Math.floor(s/60)%60;
+  return d?`${d} 天 ${h} 小时 ${m} 分`:(h?`${h} 小时 `:"")+(m||h?`${m} 分 `:"")+`${s%60} 秒`;
+}
+function fmtTime(t){return t?new Date(t*1000).toLocaleString():"—";}
+function fmtNum(n){return Number.isFinite(n)?n.toLocaleString():"—";}
+function clearData(){
+  DATA=null;$("meta").textContent="SIWC / Codex OAuth · OpenAI 兼容 API";$("overview").innerHTML="";
+  $("accounts").innerHTML='<p class="card kv">鉴权后查看账号。</p>';
+  $("modelrows").innerHTML='<tr><td colspan="6" class="kv">鉴权后查看模型。</td></tr>';
+  $("proxyinfo").textContent="可选服务，默认仅本机可用。";
+}
+async function load(){
+  const rev=++REV;
+  if(!KEY){$("keystat").textContent="请先输入 API Key";return;}
+  try{
+    const d=await api("/admin/status");if(rev!==REV)return;
+    OFF=d.time-Date.now()/1000;$("keystat").textContent="✓ 已鉴权";render(d);
+  }catch(e){if(rev!==REV)return;if(e.status===401)clearData();$("keystat").textContent="连接失败："+e.message;}
+}
+function renderQuota(a,open){
+  const q=a.quota,headers=a.rate_limits?.headers;
+  const viaProbe=q?.available,viaHeaders=headers&&Object.keys(headers).length;
+  if(!viaProbe&&!viaHeaders)return `<p class="quota kv">上游未提供额度${q?.checked_at?" · 已探测 "+fmtTime(q.checked_at):""}</p>`;
+  const data=viaProbe?q.sources:headers;
+  const rate=a.type==="codex"&&viaProbe?Object.values(q.sources).find(s=>s.status===200)?.data:null;
+  const windows=[["主窗口",rate?.primary_window],["次窗口",rate?.secondary_window]];
+  const used=windows.filter(([,w])=>Number.isFinite(w?.used_percent)).map(([label,w])=>`${label}已用 ${w.used_percent}%`);
+  return `<details class="quota kv"${open?" open":""}><summary>${used.length?used.join(" · "):"查看上游额度数据"}</summary>
+    <pre>${esc(JSON.stringify(data,null,2))}</pre>${viaProbe?"探测于 "+fmtTime(q.checked_at):"上游响应头 · "+fmtTime(a.rate_limits.at)}</details>`;
+}
+function render(d){
+  DATA=d;const codex=d.accounts.filter(a=>a.type==="codex").length;
+  const open=new Set([...$("accounts").querySelectorAll("details[open]")].map(el=>el.closest(".account").dataset.account));
+  $("meta").textContent=`${d.bind} · 更新于 ${fmtTime(d.time)} · 待完成授权 ${d.pending_logins}`;
+  $("overview").innerHTML=`<div class="card tile"><b id="ready-count"></b><span class="kv">可用账号 / 总数</span></div>
+    <div class="card tile"><b>${codex}</b><span class="kv">Codex OAuth · SIWC ${d.accounts.length-codex}</span></div>
+    <div class="card tile"><b>${d.models.length}</b><span class="kv">模型目录</span></div>`;
+  $("accounts").innerHTML=d.accounts.map(a=>{
+    const type=a.type==="codex"?"codex":"siwc", disabled=a.status==="disabled", busy=BUSY.has(a.id)?" disabled":"";
+    const source={upstream:"上游缓存",siwc:"复用 SIWC",fallback:"内置保底"}[a.models_source];
+    return `<article class="card account stack" data-account="${esc(a.id)}" data-type="${type}">
+      <div class="row"><div class="identity grow"><h3>${esc(a.email||"邮箱未提供")}</h3><p class="kv mono">${esc(a.id)}</p></div>
+        <span class="badge ${type}">${type==="codex"?"Codex":"SIWC"}</span>
+        <span class="badge ${a.plan?"plan":""}" title="套餐">${esc(a.plan||"套餐未提供")}</span>
+        <span data-health class="badge"></span></div>
+      <dl class="facts"><dt>Account ID</dt><dd class="mono">${esc(a.account_id||"未提供")}</dd>
+        <dt>Token 到期</dt><dd><b data-exp title="${fmtTime(a.expires_at)}"></b></dd>
+        <dt>最近续期</dt><dd>${fmtTime(a.last_refresh)}</dd>
+        <dt>模型目录</dt><dd>${fmtNum(a.models_count)}${source?" · "+source:""}</dd></dl>
+      <div class="stats kv"><div><b>${fmtNum(a.requests)}</b>请求</div><div><b>${fmtNum(a.successes)}</b>成功</div><div><b>${fmtNum(a.failures)}</b>失败</div></div>
+      ${a.last_error?`<p class="err">最近错误：${esc(a.last_error)}</p>`:""}
+      <div class="row"><button data-act="refresh"${busy}>强制续期</button>
+        <button class="ghost" data-act="toggle"${busy}>${disabled?"启用":"禁用"}</button>
+        <button class="ghost" data-act="quota"${busy}>刷新额度</button>
+        <button class="danger" data-act="remove"${busy}>删除</button></div>
+      ${renderQuota(a,open.has(a.id))}</article>`;
+  }).join("")||'<p class="card kv">暂无账号，请在下方添加。</p>';
+  $("modelrows").innerHTML=d.models.map(m=>`<tr><td class="mono">${esc(m.id)}</td><td>${esc(m.display_name||"—")}</td>
+    <td>${fmtNum(m.context_window)}</td><td>${fmtNum(m.max_context_window)}</td>
+    <td>${esc((m.supported_reasoning_levels||[]).map(x=>x.effort).join(" / ")||"—")}</td>
+    <td>${esc((m.available_in_plans||[]).join(", ")||"—")}</td></tr>`).join("")||'<tr><td colspan="6" class="kv">暂无模型缓存。</td></tr>';
+  $("proxyinfo").innerHTML=`配置地址 <code>${esc(d.proxy)}</code> · 可选 HTTP CONNECT 代理（需单独启动）；HTTPS 端到端加密。`;
+  tick();
+}
+function tick(){
+  if(!DATA)return;
+  const t=Date.now()/1000+OFF;let ready=0;
+  $("accounts").querySelectorAll(".account").forEach((card,i)=>{
+    const a=DATA.accounts[i],ttl=a.expires_at-t,cool=a.cooldown_until-t;
+    const [cls,label]=a.status==="disabled"?["","已停用"]:cool>0?["cool","冷却 "+fmtDur(cool)]:ttl<=0?["expired","Token 已过期"]:["ok","健康"];
+    if(cls==="ok")ready++;
+    const status=card.querySelector("[data-health]");status.className="badge "+cls;status.textContent=label;
+    card.querySelector("[data-exp]").textContent=ttl>0?fmtDur(ttl):"已过期";
+  });
+  $("ready-count").textContent=`${ready} / ${DATA.accounts.length}`;
+}
+$("accounts").addEventListener("click",async e=>{
+  const btn=e.target.closest("button[data-act]");if(!btn)return;
+  const card=btn.closest(".account"),id=card.dataset.account,kind=btn.dataset.act;
+  const a=DATA?.accounts.find(x=>x.id===id);if(!a||BUSY.has(id))return;
+  if(kind==="remove"&&!confirm("确认删除账号 "+id+"？凭证将从网关删除。"))return;
+  BUSY.add(id);card.querySelectorAll("button").forEach(b=>b.disabled=true);
+  try{
+    const enabled=a.status==="disabled", path=kind==="quota"?"/admin/quota":"/accounts/"+kind;
+    const r=await api(path,"POST",kind==="toggle"?{id,enabled}:{id});
+    if(kind==="refresh")msg(id+(r.ok?" 续期成功":" 续期失败："+(r.account?.last_error||"请查看状态")),r.ok);
+    if(kind==="toggle")msg(id+(enabled?" 已启用":" 已禁用"),true);
+    if(kind==="quota")msg(id+" · "+(r.quota?.available?"已获取额度数据":"上游未提供额度"),true);
+    if(kind==="remove")msg(id+" 已删除",true);
+  }catch(e){msg(e.message,false);}finally{BUSY.delete(id);if(DATA)render(DATA);load();}
+});
+function setLoginType(){
+  const codex=$("acct-type").value==="codex",host=codex?"localhost":"127.0.0.1";
+  $("loginhint").textContent=`在本机浏览器完成授权后，复制跳到 ${host}:1455 的完整地址；回调页打不开也可以复制。`;
+  $("cburl").placeholder=`② 粘贴完整回调 URL：http://${host}:1455/auth/callback?code=…&state=…`+(codex?"":"&client_id=oaiapp_…");
+  $("cburl").value="";$("aurl").value="";$("open-auth").removeAttribute("href");$("authurl").hidden=true;
+  msg("",true,"loginmsg");
+}
+async function loginNew(){
+  const type=$("acct-type").value,key=KEY,btn=$("login-new");btn.disabled=true;
+  try{
+    const r=await api("/login/new?type="+type);if($("acct-type").value!==type||KEY!==key)return;
+    $("aurl").value=r.authorize_url;$("open-auth").href=r.authorize_url;$("authurl").hidden=false;
+    msg("授权链接已生成（15 分钟内有效）",true,"loginmsg");load();
+  }catch(e){msg(e.message,false,"loginmsg");}finally{btn.disabled=false;}
+}
+async function copyUrl(){
+  const t=$("aurl");t.select();
+  try{if(navigator.clipboard){await navigator.clipboard.writeText(t.value);msg("已复制",true,"loginmsg");return;}}catch{}
+  const ok=document.execCommand("copy");msg(ok?"已复制":"请手动复制已选中的链接",ok,"loginmsg");
+}
+async function loginSubmit(){
+  const u=$("cburl").value.trim(),btn=$("login-submit");
+  if(!u){msg("请粘贴回调 URL",false,"loginmsg");return;}
+  btn.disabled=true;
+  try{
+    const r=await api("/login/submit","POST",{callback_url:u});setLoginType();
+    msg("✓ 入库成功："+r.account.id+"（"+(r.account.email||"邮箱未提供")+"）",true,"loginmsg");load();
+  }catch(e){msg(e.message,false,"loginmsg");}finally{btn.disabled=false;}
+}
+setInterval(tick,1000);
+setInterval(()=>{if($("auto").checked&&KEY)load();},10000);
+setLoginType();load();
+</script>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------- HTTP handler
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 600
+
+    def log_message(self, fmt, *args):
+        log.debug("%s %s", self.address_string(), fmt % args)
+
+    def _send(self, code, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _send_err(self, e):
+        self._send(e.code, {"error": {"message": e.message, "type": e.etype, "code": e.code}})
+
+    def sse_write(self, obj):
+        self.wfile.write(("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode())
+        self.wfile.flush()
+
+    def _auth(self):
+        key = STATE["api_key"].encode()
+        h = (self.headers.get("Authorization") or "").encode()
+        ok = secrets.compare_digest(h, b"Bearer " + key)
+        if not ok:
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            k = (q.get("key") or [""])[0].encode()
+            ok = bool(k) and secrets.compare_digest(k, key)
+        if ok:
+            return True
+        self._send(401, {"error": {"message": "invalid or missing API key",
+                                   "type": "invalid_request_error"}})
+        return False
+
+    def do_GET(self):
+        url = urllib.parse.urlparse(self.path)
+        path = url.path
+        if path == "/health":
+            return self._send(200, {"ok": True, "service": "siwc-gateway"})
+        if path == "/":
+            data = ADMIN_HTML.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if not self._auth():
+            return
+        try:
+            if path == "/v1/models":
+                self.handle_models()
+            elif path == "/login/new":
+                q = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+                self._send(200, login_new(q.get("type", ["siwc"])[0]))
+            elif path == "/status":
+                self._send(200, status_obj())
+            elif path == "/admin/status":
+                self._send(200, admin_status())
+            else:
+                self._send(404, {"error": {"message": "not found", "type": "invalid_request_error"}})
+        except ApiError as e:
+            self._send_err(e)
+        except Exception as e:
+            log.exception("internal error on GET %s", path)
+            self._send(500, {"error": {"message": f"internal error: {e}", "type": "server_error"}})
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        if not self._auth():
+            return
+        try:
+            ln = int(self.headers.get("Content-Length") or 0)
+            if ln > 20 * 1024 * 1024:
+                raise ApiError(413, "body too large")
+            raw = self.rfile.read(ln) if ln else b""
+            body = json.loads(raw) if raw else {}
+            if not isinstance(body, dict):
+                raise ApiError(400, "JSON object expected")
+        except ApiError as e:
+            return self._send_err(e)
+        except ValueError:
+            return self._send(400, {"error": {"message": "invalid JSON",
+                                              "type": "invalid_request_error"}})
+        t0 = now()
+        try:
+            if path == "/v1/chat/completions":
+                self.handle_chat(body)
+            elif path == "/v1/responses":
+                self.handle_responses(body)
+            elif path == "/login/submit":
+                self._send(200, login_submit(body.get("callback_url", "")))
+            elif path == "/accounts/import":
+                self._send(200, import_account(body))
+            elif path == "/accounts/refresh":
+                a = find_account(body.get("id"))
+                ok = refresh_account(a, force=True)
+                self._send(200, {"ok": ok, "account": acct_summary(a)})
+            elif path == "/accounts/remove":
+                with LOCK:
+                    STATE["accounts"] = [x for x in STATE["accounts"]
+                                         if x["id"] != body.get("id")]
+                    save_state()
+                self._send(200, {"ok": True})
+            elif path == "/accounts/toggle":
+                a = find_account(body.get("id"))
+                enabled = bool(body.get("enabled"))
+                with LOCK:
+                    a["status"] = "ok" if enabled else "disabled"
+                    if enabled:
+                        a["cooldown_until"] = 0
+                    save_state()
+                log.info("account %s %s via API", a["id"],
+                         "enabled" if enabled else "disabled")
+                self._send(200, {"ok": True, "account": acct_summary(a)})
+            elif path == "/admin/quota":
+                a = find_account(body.get("id"))
+                q = probe_quota(a)
+                fetch_models(a, force=True)  # also captures any rate-limit headers
+                self._send(200, {"ok": True, "quota": q,
+                                 "rate_limits": a.get("rate_limits")})
+            else:
+                self._send(404, {"error": {"message": "not found", "type": "invalid_request_error"}})
+        except ApiError as e:
+            log.warning("POST %s -> %s %s", path, e.code, e.message[:200])
+            self._send_err(e)
+        except Exception as e:
+            log.exception("internal error on POST %s", path)
+            self._send(500, {"error": {"message": f"internal error: {e}", "type": "server_error"}})
+        log.debug("POST %s done in %.1fs", path, now() - t0)
+
+    def handle_models(self):
+        with LOCK:
+            accts = list(STATE["accounts"])
+        for a in accts:
+            if a.get("status") == "disabled":
+                continue
+            if not a.get("models") or now() - a.get("models_fetched_at", 0) > MODEL_CACHE_TTL:
+                fetch_models(a)
+        self._send(200, {"object": "list", "data": aggregate_catalog(accts)})
+
+    def handle_chat(self, body):
+        model = body.get("model")
+        if not model:
+            raise ApiError(400, "'model' is required")
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages:
+            raise ApiError(400, "'messages' must be a non-empty list")
+        payload = {"model": model, "input": messages_to_items(messages),
+                   "store": False, "stream": True}
+        if body.get("reasoning_effort"):
+            payload["reasoning"] = {"effort": body["reasoning_effort"]}
+        elif isinstance(body.get("reasoning"), dict):
+            payload["reasoning"] = body["reasoning"]
+        if body.get("tools"):
+            payload["tools"] = convert_tools(body["tools"])
+        if body.get("tool_choice") is not None:
+            payload["tool_choice"] = convert_tool_choice(body["tool_choice"])
+        if body.get("parallel_tool_calls") is not None:
+            payload["parallel_tool_calls"] = body["parallel_tool_calls"]
+        mt = body.get("max_completion_tokens") or body.get("max_tokens")
+        if mt:
+            payload["max_output_tokens"] = mt
+        for k in ("temperature", "top_p"):
+            if body.get(k) is not None:
+                payload[k] = body[k]
+        a, resp = open_upstream(payload)
+        t0 = now()
+        if body.get("stream"):
+            stream_chat(self, model, resp,
+                        bool((body.get("stream_options") or {}).get("include_usage")), a)
+            log.info("chat model=%s acct=%s stream=1 dur=%.1fs", model, a["id"], now() - t0)
+        else:
+            try:
+                result = aggregate_chat(model, resp)
+            except ApiError:
+                note_failure(a)
+                raise
+            note_success(a)
+            self._send(200, result)
+            log.info("chat model=%s acct=%s stream=0 dur=%.1fs finish=%s",
+                     model, a["id"], now() - t0, result["choices"][0]["finish_reason"])
+
+    def handle_responses(self, body):
+        payload = dict(body)
+        inp = payload.get("input")
+        if isinstance(inp, str):
+            payload["input"] = [{"role": "user", "content": inp}]
+        elif inp is None:
+            raise ApiError(400, "'input' is required")
+        payload["store"] = False
+        payload["stream"] = True
+        client_stream = bool(body.get("stream"))
+        model = payload.get("model", "?")
+        a, resp = open_upstream(payload)
+        t0 = now()
+        if client_stream:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            try:
+                while True:
+                    b = resp.read(8192)
+                    if not b:
+                        break
+                    self.wfile.write(b)
+                    self.wfile.flush()
+            except OSError as e:
+                log.warning("responses pipe error: %s", e)
+                note_failure(a)
+            else:
+                note_success(a)
+            finally:
+                resp.close()
+            log.info("responses model=%s acct=%s stream=pipe dur=%.1fs", model, a["id"], now() - t0)
+        else:
+            completed = failed = None
+            try:
+                for ev in sse_events(resp):
+                    t = ev.get("type", "")
+                    if t in ("response.completed", "response.incomplete"):
+                        completed = ev.get("response", {})
+                    elif t in ("response.failed", "error"):
+                        failed = ev
+            finally:
+                resp.close()
+            if completed is None:
+                note_failure(a)
+                raise ApiError(502, extract_err(failed) if failed
+                               else "upstream ended without response.completed", "upstream_error")
+            note_success(a)
+            self._send(200, completed)
+            log.info("responses model=%s acct=%s stream=0 dur=%.1fs", model, a["id"], now() - t0)
+
+
+def status_obj():
+    with LOCK:
+        return {"service": "siwc-gateway", "bind": f"{BIND_HOST}:{PORT}", "time": now(),
+                "accounts": [acct_summary(a) for a in STATE["accounts"]],
+                "pending_logins": len(STATE.get("pending_logins", {}))}
+
+
+def account_catalog(a, accts):
+    cached = a.get("models") or []
+    if cached or a["type"] != "codex":
+        return cached, "upstream" if cached else None
+    # Codex may return HTTP 200 with an empty catalog. Never overwrite a usable cache.
+    shared = {}
+    for other in accts:
+        if other["type"] == "siwc" and other.get("status") != "disabled":
+            for m in other.get("models", []):
+                slug = m.get("slug") or m.get("id")
+                if slug:
+                    shared.setdefault(slug, m)
+    return (list(shared.values()), "siwc") if shared else (CODEX_FALLBACK_MODELS, "fallback")
+
+
+def aggregate_catalog(accts):
+    """Dedup cached model catalogs, preferring real upstream metadata over fallback."""
+    data, seen = [], set()
+    for a in sorted(accts, key=lambda a: not a.get("models")):
+        if a.get("status") == "disabled":
+            continue
+        models, _ = account_catalog(a, accts)
+        for m in models:
+            slug = m.get("slug") or m.get("id")
+            if not slug or slug in seen:
+                continue
+            seen.add(slug)
+            entry = {"id": slug, "object": "model",
+                     "created": int(a.get("models_fetched_at") or now()),
+                     "owned_by": "siwc"}
+            for k in ("display_name", "description", "context_window", "max_context_window",
+                      "supported_reasoning_levels", "default_reasoning_level",
+                      "input_modalities", "available_in_plans"):
+                if k in m:
+                    entry[k] = m[k]
+            data.append(entry)
+    data.sort(key=lambda x: x["id"])
+    return data
+
+
+def admin_status():
+    with LOCK:
+        accts = list(STATE["accounts"])
+        return {
+            "service": "siwc-gateway", "bind": f"{BIND_HOST}:{PORT}",
+            "proxy": f"{PROXY_HOST}:{PROXY_PORT}", "time": now(),
+            "pending_logins": len(STATE.get("pending_logins", {})),
+            "accounts": [dict(acct_summary(a),
+                              client_id=a.get("client_id"),
+                              models_fetched_at=a.get("models_fetched_at", 0),
+                              rate_limits=a.get("rate_limits"),
+                              quota=a.get("quota")) for a in accts],
+            "models": aggregate_catalog(accts),
+        }
+
+
+# ---------------------------------------------------------------- background refresh
+
+def refresh_loop():
+    while True:
+        try:
+            with LOCK:
+                accts = list(STATE["accounts"])
+            for a in accts:
+                if a.get("status") == "disabled":
+                    continue
+                if a.get("expires_at", 0) - now() < REFRESH_MARGIN:
+                    refresh_account(a)
+            with LOCK:
+                pend = STATE.get("pending_logins", {})
+                expired = [s for s, v in pend.items() if now() - v.get("created_at", 0) > LOGIN_TTL]
+                for s in expired:
+                    pend.pop(s, None)
+                if expired:
+                    save_state()
+        except Exception:
+            log.exception("refresh loop error")
+        time.sleep(REFRESH_CHECK_EVERY)
+
+
+# ---------------------------------------------------------------- serve / CLI
+
+def serve():
+    global BIND_HOST, STATE
+    try:
+        address = ipaddress.IPv4Address("127.0.0.1" if BIND_HOST == "localhost" else BIND_HOST)
+    except ipaddress.AddressValueError:
+        sys.exit("SIWC_HOST must be localhost or a specific IPv4 address")
+    if address.is_unspecified or not 1 <= PORT <= 65535:
+        sys.exit("SIWC_HOST must not be a wildcard, and SIWC_PORT must be between 1 and 65535")
+    BIND_HOST = str(address)
+    os.umask(0o077)
+    os.makedirs(BASE_DIR, exist_ok=True)
+    os.chmod(BASE_DIR, 0o700)
+    with LOCK:
+        STATE = load_state()
+        save_state()
+    setup_logging()
+    httpd = None
+    for _ in range(40):
+        try:
+            httpd = ThreadingHTTPServer((BIND_HOST, PORT), Handler)
+            break
+        except OSError as e:
+            log.warning("bind %s:%s failed (%s); retry in 3s", BIND_HOST, PORT, e)
+            time.sleep(3)
+    if httpd is None:
+        log.error("cannot bind %s:%s; exiting", BIND_HOST, PORT)
+        sys.exit(1)
+    httpd.daemon_threads = True
+    threading.Thread(target=refresh_loop, daemon=True, name="refresh").start()
+    print(f"SIWC gateway listening on http://{BIND_HOST}:{PORT}", flush=True)
+    print(f"Admin UI: http://{BIND_HOST}:{PORT}/ (API key auth)", flush=True)
+    print(f"Credentials: {CRED_PATH}", flush=True)
+    log.info("gateway started on %s:%s (%d accounts)", BIND_HOST, PORT, len(STATE["accounts"]))
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def cli_call(method, path, body=None):
+    try:
+        with open(CRED_PATH) as f:
+            key = json.load(f)["api_key"]
+    except Exception as e:
+        print(f"cannot read {CRED_PATH}: {e}", file=sys.stderr)
+        sys.exit(1)
+    url = f"http://{BIND_HOST}:{PORT}{path}"
+    try:
+        status, _, bodyb = http_req(method, url,
+                                    headers={"Authorization": "Bearer " + key}, json_body=body)
+    except Exception as e:
+        print(f"cannot reach gateway at {url}: {e}\n"
+              "check that the gateway is running and that SIWC_HOST / SIWC_PORT match",
+              file=sys.stderr)
+        sys.exit(1)
+    print(bodyb.decode("utf-8", "replace"))
+    sys.exit(0 if status < 400 else 1)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="SIWC Gateway (ChatGPT subscription -> OpenAI API)")
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("serve", help="run the gateway (default)")
+    sub.add_parser("key", help="print API key")
+    sub.add_parser("status", help="account status")
+    p = sub.add_parser("login-new", help="get authorize URL for a new account")
+    p.add_argument("--type", choices=ACCOUNT_TYPES, default="siwc")
+    p = sub.add_parser("login-submit", help="finish login with pasted callback URL")
+    p.add_argument("callback_url")
+    p = sub.add_parser("import", help="import token JSON file")
+    p.add_argument("file")
+    p.add_argument("--id", default=None)
+    p.add_argument("--type", choices=ACCOUNT_TYPES, help="override the type in the file (default: siwc)")
+    p = sub.add_parser("refresh", help="force token refresh")
+    p.add_argument("id")
+    p = sub.add_parser("remove", help="remove account")
+    p.add_argument("id")
+    args = ap.parse_args()
+    cmd = args.cmd or "serve"
+    if cmd == "serve":
+        return serve()
+    if cmd == "key":
+        with open(CRED_PATH) as f:
+            print(json.load(f)["api_key"])
+        return
+    if cmd == "status":
+        return cli_call("GET", "/status")
+    if cmd == "login-new":
+        return cli_call("GET", "/login/new?type=" + args.type)
+    if cmd == "login-submit":
+        return cli_call("POST", "/login/submit", {"callback_url": args.callback_url})
+    if cmd == "import":
+        with open(os.path.expanduser(args.file)) as f:
+            d = json.load(f)
+        if args.id:
+            d["id"] = args.id
+        if args.type:
+            d["type"] = args.type
+        return cli_call("POST", "/accounts/import", d)
+    if cmd == "refresh":
+        return cli_call("POST", "/accounts/refresh", {"id": args.id})
+    if cmd == "remove":
+        return cli_call("POST", "/accounts/remove", {"id": args.id})
+
+
+if __name__ == "__main__":
+    main()
