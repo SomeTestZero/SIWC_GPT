@@ -16,9 +16,29 @@ Windows 可把下文的 `python3` 换成 `py -3` 或 `python`。默认只监听�
 
 - 管理页：<http://127.0.0.1:8318/>
 - 健康检查：`curl -fsS http://127.0.0.1:8318/health`，不需要账号或密钥。
-- API Base URL：`http://127.0.0.1:8318/v1`。在另一个终端执行 `python3 siwc_gateway.py key` 查看首次启动自动生成的网关密钥。API 请求用 `Authorization: Bearer <网关密钥>`，不要把密钥放在 URL 或贴到日志、聊天里。
+- API Base URL：`http://127.0.0.1:8318/v1`。密钥见下节。
 
-同一个网关密钥也能管理账号。不要提供给不受信任的客户端，也不要把网关或代理暴露到公网；远程使用时建议走 SSH 转发或有访问控制的私网。
+不要把网关或代理暴露到公网；远程使用时建议走 SSH 转发或有访问控制的私网。
+
+## 获取网关 API Key
+
+首次运行 `serve` 会自动生成网关密钥。另开一个终端，在网关所在主机上，以运行服务的用户从项目目录执行：
+
+```sh
+python3 siwc_gateway.py key
+```
+
+`key` 只把已保存的密钥输出到标准输出，不发起网络请求，也不要求已接入账号。如果使用了自定义数据目录，执行命令时需设置与服务相同的 `SIWC_DATA_DIR`，例如 `SIWC_DATA_DIR=/path/to/siwc-data python3 siwc_gateway.py key`。如果找不到状态文件，请确认数据目录或先启动一次网关。
+
+在 POSIX shell 脚本中，可以把输出直接传给支持以下环境变量的客户端：
+
+```sh
+OPENAI_API_KEY="$(python3 siwc_gateway.py key)" || exit 1
+export OPENAI_API_KEY
+export OPENAI_BASE_URL="http://127.0.0.1:8318/v1"
+```
+
+API 请求使用 `Authorization: Bearer <网关密钥>`。这不是 OpenAI 官方 API Key，同一个网关密钥也能管理账号；只交给信任的客户端。不要把密钥放进 URL、日志或 Git，也不要在开启 `set -x` 时运行取值脚本。
 
 ## 接入账号
 
@@ -35,7 +55,9 @@ Windows 可把下文的 `python3` 换成 `py -3` 或 `python`。默认只监听�
 | `POST /v1/responses` | Responses 转发；发往上游时使用 SSE 且设置 `store:false` |
 | `GET /status`、`GET /admin/status` | 账号状态及管理页数据 |
 
-网关会在账号间轮换，遇到上游失败时按账号记录冷却并尝试下一可用账号；后台在 access token 到期前续期。如上游返回新的 refresh token，会原子更新凭证文件。上游不提供额度时，管理页不会拿本地请求计数冒充剩余额度。
+网关优先复用当前可用的账号，不再每次请求轮换，以便复用上游的提示词缓存。当前账号被禁用、处于冷却或连接上游时遇到可切换的失败（如限流），网关会尝试下一个可用账号。如果解析上游响应时才识别到失败，网关不会重放该请求，而是让下一次请求尝试换账号；遇到额度耗尽则把原账号冷却 10 分钟。Responses 的流式直通不解析事件内容。
+
+后台在 access token 到期前续期。如上游返回新的 refresh token，会原子更新凭证文件。上游不提供额度时，管理页不会拿本地请求计数冒充剩余额度。
 
 ## 配置与数据
 

@@ -2,7 +2,7 @@
 """SIWC Gateway — SIWC and Codex OAuth accounts -> OpenAI-compatible API.
 
 Zero dependencies (Python stdlib only), single file, self-contained.
-Binds to loopback by default. Multi-account round-robin + failover + auto token refresh.
+Binds to loopback by default. Sticky account selection + failover + auto token refresh.
 
 HTTP endpoints (all require "Authorization: Bearer <api_key>" or ?key=<api_key>,
 except /health and the / admin page HTML itself):
@@ -109,7 +109,7 @@ def load_state():
     else:
         st = {}
     st.setdefault("api_key", "sk-siwc-" + secrets.token_urlsafe(32))
-    st.setdefault("rr_index", 0)
+    st.setdefault("rr_index", 0)  # Legacy key; now the preferred starting account.
     st.setdefault("accounts", [])
     st.setdefault("pending_logins", {})
     for a in st["accounts"]:
@@ -181,7 +181,7 @@ def extract_err(ev):
         return "upstream error"
     e = ev.get("error") or (ev.get("response") or {}).get("error") or ev
     if isinstance(e, dict):
-        return e.get("message") or json.dumps(e)[:300]
+        return str(e.get("message") or json.dumps(e)[:300])
     return str(e)[:300]
 
 
@@ -251,6 +251,20 @@ def find_account(acct_id):
     raise ApiError(404, f"account not found: {acct_id}")
 
 
+def remove_account(acct_id):
+    with LOCK:
+        accts = STATE["accounts"]
+        for i, a in enumerate(accts):
+            if a["id"] == acct_id:
+                preferred = STATE.get("rr_index", 0) % len(accts)
+                accts.pop(i)
+                if i < preferred:
+                    preferred -= 1
+                STATE["rr_index"] = preferred % len(accts) if accts else 0
+                save_state()
+                break
+
+
 def acct_summary(a):
     with LOCK:
         models, source = account_catalog(a, STATE["accounts"])
@@ -290,10 +304,29 @@ def note_success(a):
         save_state()
 
 
-def note_failure(a):
+def note_failure(a, cooldown_secs=0, err=""):
+    """Record a response failure and move off the preferred account for the next request."""
     with LOCK:
         a["failures"] = a.get("failures", 0) + 1
+        if cooldown_secs:
+            a["cooldown_until"] = max(a.get("cooldown_until", 0), now() + cooldown_secs)
+            a["last_error"] = err[:500]
+        accts = STATE["accounts"]
+        if accts:
+            i = STATE.get("rr_index", 0) % len(accts)
+            # A late failure must not undo another request's failover.
+            if accts[i] is a:
+                STATE["rr_index"] = (i + 1) % len(accts)
         save_state()
+    if cooldown_secs:
+        log.warning("account %s cooldown %ss: %s", a["id"], cooldown_secs, err[:200])
+
+
+QUOTA_WORDS = ("usage limit", "quota", "insufficient", "billing", "credit")
+
+
+def quota_cooldown(message):
+    return 600 if any(word in message.lower() for word in QUOTA_WORDS) else 0
 
 
 LIMIT_PREFIXES = ("x-ratelimit", "x-quota", "x-credits", "x-usage", "x-oai-quota")
@@ -637,15 +670,14 @@ def sse_events(resp):
 
 
 def open_upstream(payload):
-    """Round-robin pick + failover. Returns (account, streaming HTTPResponse)."""
+    """Reuse the preferred account for prompt caching, with failover to the next usable one."""
     with LOCK:
         full = list(STATE["accounts"])
         if not full:
             raise ApiError(503, "no accounts configured; use /login/new or /accounts/import",
                            "no_accounts")
         i = STATE.get("rr_index", 0) % len(full)
-        STATE["rr_index"] = (i + 1) % len(full)
-        order = [full[(i + k) % len(full)] for k in range(len(full))]
+        order = full[i:] + full[:i]
     if "reasoning_effort" in payload:
         payload = dict(payload)
         effort = payload.pop("reasoning_effort")
@@ -671,6 +703,11 @@ def open_upstream(payload):
                 resp = urllib.request.urlopen(req, timeout=UPSTREAM_TIMEOUT)
                 with LOCK:
                     a["requests"] = a.get("requests", 0) + 1
+                    # The live list may have changed while opening the response.
+                    for i, current in enumerate(STATE["accounts"]):
+                        if current is a:
+                            STATE["rr_index"] = i
+                            break
                     save_state()
                 capture_limits(a, resp.headers)
                 return a, resp
@@ -693,9 +730,8 @@ def open_upstream(payload):
                     set_cooldown(a, secs, f"429: {msg}")
                 elif code == 403:
                     set_cooldown(a, 120, f"403: {msg}")
-                elif code == 400 and any(w in body.lower() for w in
-                                         ("quota", "insufficient", "billing", "credit")):
-                    set_cooldown(a, 600, f"400 quota: {msg}")
+                elif code == 400 and (secs := quota_cooldown(body)):
+                    set_cooldown(a, secs, f"400 quota: {msg}")
                 elif code == 400:
                     with LOCK:
                         a["last_error"] = f"400: {msg}"[:500]
@@ -945,12 +981,13 @@ def stream_chat(handler, model, resp, include_usage, acct=None):
         except Exception:
             pass
     if completed is None:
+        err_msg = extract_err(failed) if failed is not None else ""
         if failed is not None:
-            log.error("upstream failed mid-stream: %s", extract_err(failed))
+            log.error("upstream failed mid-stream: %s", err_msg)
         else:
             log.error("upstream stream ended without response.completed")
         if acct is not None:
-            note_failure(acct)
+            note_failure(acct, quota_cooldown(err_msg), err_msg)
     elif acct is not None:
         note_success(acct)
     usage = map_usage((completed or {}).get("usage"))
@@ -1320,10 +1357,7 @@ class Handler(BaseHTTPRequestHandler):
                 ok = refresh_account(a, force=True)
                 self._send(200, {"ok": ok, "account": acct_summary(a)})
             elif path == "/accounts/remove":
-                with LOCK:
-                    STATE["accounts"] = [x for x in STATE["accounts"]
-                                         if x["id"] != body.get("id")]
-                    save_state()
+                remove_account(body.get("id"))
                 self._send(200, {"ok": True})
             elif path == "/accounts/toggle":
                 a = find_account(body.get("id"))
@@ -1396,8 +1430,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             try:
                 result = aggregate_chat(model, resp)
-            except ApiError:
-                note_failure(a)
+            except ApiError as e:
+                note_failure(a, quota_cooldown(e.message), e.message)
                 raise
             note_success(a)
             self._send(200, result)
@@ -1451,9 +1485,9 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 resp.close()
             if completed is None:
-                note_failure(a)
-                raise ApiError(502, extract_err(failed) if failed
-                               else "upstream ended without response.completed", "upstream_error")
+                err_msg = extract_err(failed) if failed else "upstream ended without response.completed"
+                note_failure(a, quota_cooldown(err_msg), err_msg)
+                raise ApiError(502, err_msg, "upstream_error")
             note_success(a)
             self._send(200, completed)
             log.info("responses model=%s acct=%s stream=0 dur=%.1fs", model, a["id"], now() - t0)

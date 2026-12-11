@@ -25,6 +25,30 @@ def tokens(account_id='test-account'):
                 'chatgpt_account_id': account_id, 'chatgpt_plan_type': 'plus'}}), 'expires_in': 5000}
 
 
+def sse_response(*events):
+    resp = io.BytesIO(b''.join(b'data: ' + json.dumps(e).encode() + b'\n\n' for e in events))
+    resp.headers = {}
+    return resp
+
+
+class CaptureHandler:
+    def __init__(self):
+        self.frames = []
+        self.wfile = io.BytesIO()
+
+    def send_response(self, *args):
+        pass
+
+    def send_header(self, *args):
+        pass
+
+    def end_headers(self):
+        pass
+
+    def sse_write(self, obj):
+        self.frames.append(obj)
+
+
 class GatewayTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -143,29 +167,44 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(gw.acct_summary(codex)['models_source'], 'siwc')
         self.assertEqual(gw.aggregate_catalog([codex, siwc])[0]['context_window'], 256000)
 
-    def test_mixed_rotation_and_failover_reuse_sse(self):
-        gw.new_account(tokens(), 'oaiapp_test', acct_id='acct1')
+    def test_mixed_accounts_stick_after_success_and_failover(self):
+        first = gw.new_account(tokens(), 'oaiapp_test', acct_id='acct1')
         gw.new_account(tokens(), gw.CODEX_CLIENT_ID, acct_id='acct3', account_type='codex')
         event = {'type': 'response.completed', 'response': {'output': [
             {'type': 'message', 'content': [{'type': 'output_text', 'text': 'ok'}]}]}}
         calls = []
+        rate_limited = False
 
         def get(req, timeout):
             calls.append(req)
-            resp = io.BytesIO(b'data: ' + json.dumps(event).encode() + b'\n\n')
-            resp.headers = {}
-            return resp
+            if rate_limited and req.full_url.startswith(gw.API_BASE):
+                raise HTTPError(req.full_url, 429, 'rate limited', {'Retry-After': '20'}, io.BytesIO(b'test 429'))
+            return sse_response(event)
 
         model = 'gpt-6.2-sol'
         payload = {'model': model, 'input': [{'role': 'user', 'content': 'test'}],
                    'store': False, 'stream': True, 'reasoning_effort': 'low'}
-        with patch.object(gw.urllib.request, 'urlopen', side_effect=get):
-            for expected in ('acct1', 'acct3', 'acct1', 'acct3'):
-                a, resp = gw.open_upstream(payload)
-                self.assertEqual(a['id'], expected)
-                self.assertEqual(gw.aggregate_chat(model, resp)['choices'][0]['message']['content'], 'ok')
-        for n, req in enumerate(calls):
-            codex = n % 2
+
+        def check_account(expected):
+            a, resp = gw.open_upstream(payload)
+            self.assertEqual(a['id'], expected)
+            self.assertEqual(gw.aggregate_chat(model, resp)['choices'][0]['message']['content'], 'ok')
+
+        stamp = gw.now()
+        with patch.object(gw.urllib.request, 'urlopen', side_effect=get), patch.object(gw, 'now', return_value=stamp):
+            check_account('acct1')
+            check_account('acct1')
+            rate_limited = True
+            check_account('acct3')
+            self.assertEqual(first['cooldown_until'], stamp + 20)
+            self.assertEqual(gw.load_state()['rr_index'], 1)
+            # The old account recovering does not steal traffic back from the new one.
+            rate_limited = False
+            first['cooldown_until'] = 0
+            check_account('acct3')
+
+        self.assertEqual(len(calls), 5)
+        for req, codex in zip(calls, (False, False, False, True, True)):
             self.assertEqual(req.full_url, (gw.CODEX_API if codex else gw.API_BASE) + '/responses')
             headers = {k.lower(): v for k, v in req.header_items()}
             self.assertEqual(headers.get('chatgpt-account-id'), 'test-account' if codex else None)
@@ -174,53 +213,66 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(json.loads(req.data)['reasoning'], {'effort': 'low'})
             self.assertNotIn('reasoning_effort', json.loads(req.data))
 
-        def flaky(req, timeout):
-            if req.full_url.startswith(gw.API_BASE):
-                raise HTTPError(req.full_url, 429, 'rate limited', {'Retry-After': '20'}, io.BytesIO(b'test 429'))
-            return get(req, timeout)
+    def test_late_failure_and_removing_another_account_keep_the_preferred_one(self):
+        first, second, third = [gw.new_account(tokens(), f'oaiapp_test{i}') for i in range(3)]
+        gw.STATE['rr_index'] = 2
+        gw.note_failure(first)
+        self.assertEqual(first['failures'], 1)
+        self.assertEqual(gw.STATE['rr_index'], 2)
 
-        with patch.object(gw.urllib.request, 'urlopen', side_effect=flaky):
-            a, resp = gw.open_upstream(payload)
-            self.assertEqual(a['id'], 'acct3')
-            resp.close()
-        self.assertGreater(gw.find_account('acct1')['cooldown_until'], gw.now())
+        gw.remove_account(first['id'])
+        self.assertIs(gw.STATE['accounts'][gw.STATE['rr_index']], third)
+        gw.remove_account(third['id'])
+        self.assertIs(gw.STATE['accounts'][gw.STATE['rr_index']], second)
 
+    def test_nonstream_quota_error_cools_account_without_replaying_request(self):
+        first = gw.new_account(tokens(), 'oaiapp_first')
+        backup = gw.new_account(tokens(), 'oaiapp_backup')
+        cases = (
+            (gw.Handler.handle_chat, {'model': 'test', 'messages': [{'role': 'user', 'content': 'test'}]}),
+            (gw.Handler.handle_responses, {'model': 'test', 'input': 'test'}),
+        )
+        stamp = gw.now()
+        message = 'Subscription Sharing usage limit reached'
+        event = {'type': 'response.failed', 'response': {'error': {'message': message}}}
+        for handle, body in cases:
+            with self.subTest(endpoint=handle.__name__), patch.object(gw, 'now', return_value=stamp):
+                gw.STATE['rr_index'] = 0
+                first['cooldown_until'] = 0
+                with patch.object(gw.urllib.request, 'urlopen', return_value=sse_response(event)) as get:
+                    with self.assertRaisesRegex(gw.ApiError, message):
+                        handle(CaptureHandler(), body)
+                    get.assert_called_once()
+                self.assertEqual(first['cooldown_until'], stamp + 600)
+                self.assertEqual(first['last_error'], message)
+                self.assertEqual(gw.load_state()['rr_index'], 1)
+                with patch.object(gw.urllib.request, 'urlopen', return_value=sse_response()):
+                    a, resp = gw.open_upstream({'model': 'test'})
+                    resp.close()
+                self.assertIs(a, backup)
 
     def test_stream_chat_finish_reason_matches_outcome(self):
-        class Handler:
-            def __init__(self):
-                self.frames = []
-                self.wfile = io.BytesIO()
-
-            def send_response(self, *args):
-                pass
-
-            def send_header(self, *args):
-                pass
-
-            def end_headers(self):
-                pass
-
-            def sse_write(self, obj):
-                self.frames.append(obj)
-
-        def sse(*events):
-            return io.BytesIO(b''.join(b'data: ' + json.dumps(e).encode() + b'\n\n' for e in events))
-
+        gw.new_account(tokens(), 'oaiapp_backup')
         cases = (
-            ([{'type': 'response.completed', 'response': {'status': 'completed', 'output': []}}], 'stop', True),
-            ([{'type': 'response.incomplete', 'response': {'status': 'incomplete', 'output': []}}], 'length', True),
-            ([{'type': 'response.failed', 'response': {'error': {'message': 'boom'}}}], 'error', False),
-            ([{'type': 'response.output_text.delta', 'delta': 'partial'}], 'error', False),
+            ([{'type': 'response.completed', 'response': {'status': 'completed', 'output': []}}], 'stop', 0),
+            ([{'type': 'response.incomplete', 'response': {'status': 'incomplete', 'output': []}}], 'length', 0),
+            ([{'type': 'response.failed', 'response': {'error': {'message': 'boom'}}}], 'error', 0),
+            ([{'type': 'error', 'error': {'message': 'usage limit reached'}}], 'error', 600),
+            ([{'type': 'response.output_text.delta', 'delta': 'partial'}], 'error', 0),
         )
-        for i, (events, finish, ok) in enumerate(cases):
-            with self.subTest(finish=finish):
+        stamp = gw.now()
+        for i, (events, finish, cooldown) in enumerate(cases, 1):
+            with self.subTest(case=i, finish=finish), patch.object(gw, 'now', return_value=stamp):
                 acct = gw.new_account(tokens(), f'oaiapp_test{i}')
-                handler = Handler()
-                gw.stream_chat(handler, 'gpt-6.2-sol', sse(*events), True, acct)
+                gw.STATE['rr_index'] = i
+                handler = CaptureHandler()
+                gw.stream_chat(handler, 'gpt-6.2-sol', sse_response(*events), True, acct)
                 self.assertEqual(handler.frames[-1]['choices'][0]['finish_reason'], finish)
+                ok = finish != 'error'
                 self.assertEqual(acct['successes'], 1 if ok else 0)
                 self.assertEqual(acct['failures'], 0 if ok else 1)
+                self.assertEqual(acct['cooldown_until'], stamp + cooldown if cooldown else 0)
+                self.assertEqual(gw.load_state()['rr_index'], i if ok else 0)
 
 
 if __name__ == '__main__':
