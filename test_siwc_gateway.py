@@ -135,6 +135,64 @@ class GatewayTests(unittest.TestCase):
                          str(uuid.uuid5(uuid.NAMESPACE_URL, 'siwc-gateway:' + codex['id'])))
         self.assertNotIn('session_id', gw.upstream_headers(siwc))
 
+    def test_refresh_session_ended_queues_relogin(self):
+        a = gw.new_account(tokens(), gw.CODEX_CLIENT_ID, account_type='codex')
+        body = b'{"error":{"message":"Your session has ended. Please log in again."}}'
+        with patch.object(gw, 'http_req', return_value=(401, {}, body)):
+            self.assertFalse(gw.refresh_account(a, force=True))
+        self.assertEqual(a['status'], 'relogin')
+        self.assertFalse(gw.ensure_fresh(a))
+        self.assertEqual(gw.RELOGIN_QUEUE.get_nowait(), a['id'])
+        self.assertIn('relogin_queued', [e['kind'] for e in gw.load_state()['events']])
+
+    def test_relogin_replaces_tokens_in_place(self):
+        a = gw.new_account(tokens('same-id'), gw.CODEX_CLIENT_ID, acct_id='acct9',
+                           account_type='codex')
+        a['status'] = 'relogin'
+        pend = gw.login_new('codex')
+        cb = f"http://localhost:1455/auth/callback?code=c1&state={pend['state']}"
+        newtok = tokens('same-id')
+        newtok['refresh_token'] = 'rotated-rt'
+        with patch.object(gw, 'find_relogin_secrets',
+                          return_value=('test@example.invalid', 'pw', 'secret', None)), \
+             patch.object(gw, 'run_relogin_browser', return_value=cb), \
+             patch.object(gw, 'http_req', return_value=(200, {}, json.dumps(newtok).encode())), \
+             patch.object(gw, 'fetch_models'):
+            gw.repair_account('acct9')
+        self.assertEqual(a['status'], 'ok')
+        self.assertEqual(a['tokens']['refresh_token'], 'rotated-rt')
+        self.assertEqual(a['id'], 'acct9')
+        self.assertEqual(len(gw.STATE['accounts']), 1)
+        self.assertIn('relogin_ok', [e['kind'] for e in gw.load_state()['events']])
+
+    def test_codex_quota_summary_and_profile(self):
+        a = gw.new_account(tokens(), gw.CODEX_CLIENT_ID, account_type='codex')
+        wham = {"plan_type": "plus", "rate_limit": {"allowed": True, "limit_reached": False,
+                "primary_window": {"used_percent": 12, "limit_window_seconds": 18000,
+                                   "reset_at": 1797103496},
+                "secondary_window": {"used_percent": 2, "limit_window_seconds": 604800,
+                                     "reset_at": 1797662019}},
+                "credits": {"balance": "0"},
+                "model_usage": {"gpt-6-astra": {"available": True},
+                                "gpt-6-sol": {"available": False}}}
+        me = {"object": "user", "name": "T T", "country": "US", "region": "California",
+              "created": 1796228392, "phone_number": "+18653076016"}
+
+        def get(method, url, **kw):
+            return (200, {}, json.dumps(wham if url.endswith('/wham/usage') else me).encode())
+
+        with patch.object(gw, 'http_req', side_effect=get), \
+             patch.object(gw, 'ensure_fresh', return_value=True):
+            q = gw.probe_quota(a)
+        s = q['summary']
+        self.assertEqual(s['primary']['used_percent'], 12)
+        self.assertEqual(s['primary']['reset_at'], 1797103496)
+        self.assertEqual(s['secondary']['used_percent'], 2)
+        self.assertEqual(s['models_unavailable'], ['gpt-6-sol'])
+        self.assertEqual(s['profile']['phone'], '+18****6016')
+        self.assertEqual(s['profile']['country'], 'US')
+        self.assertEqual(gw.acct_summary(a)['quota_summary']['primary']['used_percent'], 12)
+
     def test_refresh_persists_rotated_token_and_preserves_unrotated(self):
         codex = gw.new_account(tokens(), gw.CODEX_CLIENT_ID, account_type='codex')
         siwc = gw.new_account(tokens(), 'oaiapp_test')

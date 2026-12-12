@@ -64,3 +64,33 @@ docker run --rm --network host \
   （finally 恢复原状态），responses/chat 各连发两次同前缀，打印 usage 原文。
 - 上游直连 A/B（store / session_id 变量）：服务器 `~/siwc-automation/store_ab_probe.py`
   （仓库外一次性诊断脚本），参数 `账号id [model] [前缀重复次数]`。
+
+## 会话失效自动修复（relogin）
+
+- 触发：续期收到 401 且正文含 `session has ended` / `please log in again`（上游撤销会话）
+  → 账号标记 `relogin`（选型跳过）→ 事件 `relogin_queued` → 后台 worker 自动修复。
+- worker 流程：按 email 在 `SIWC_RELOGIN_FILES`（默认
+  `~/siwc-automation/accounts.txt:~/siwc-automation/codex_accounts.txt`）找凭证 →
+  docker 跑 `siwc_add_accounts.py --print-callback` 拿回调 →
+  `login_submit(callback, replace_id=账号id)` **原地换 token**（保留 id、计数、额度）→
+  事件 `relogin_ok`。失败指数退避 300s→3600s 重试（`relogin_retry`）；
+  找不到凭证记 `relogin_nosecrets` 每小时重试。
+- 手动：管理页“重新登录”按钮或 `POST /accounts/relogin {"id"}`（强制入队）。
+  worker 不可用时的手动兜底：移除旧条目 → 脚本 `--only 邮箱` 重登 → 强制续期验证。
+- **审计留存**：`STATE["events"]` 环形 200 条持久化在 credentials.json，同步写
+  gateway.log，管理页“事件”面板展示最近 20 条。
+- 临时凭证文件 `.relogin-<uuid>.txt`（0600）用完即删。
+- 环境变量：`SIWC_RELOGIN_FILES`、`SIWC_RELOGIN_WORKDIR`（默认 `~/siwc-automation`，
+  需含脚本）、`SIWC_RELOGIN_IMAGE`（默认 playwright python:v1.66.0-jammy）。
+
+## Codex 额度与档案信息
+
+- `GET chatgpt.com/backend-api/wham/usage`：`rate_limit.primary_window`（5h）/
+  `secondary_window`（7d）的 `used_percent`、`reset_at`、`limit_window_seconds`；
+  `limit_reached`/`allowed`；`plan_type`；`credits.balance`；`model_usage` 逐模型可用性。
+- `GET chatgpt.com/backend-api/me`：name、country、region、created、phone_number
+  （页面脱敏显示）。
+- `probe_quota()` 存原始 sources + 结构化 `summary`；后台每 `SIWC_QUOTA_INTERVAL`
+  （默认 600s）自动探测 codex 账号；页面“刷新额度”手动触发。
+- 页面展示：5h/7d 已用% · 5h 重置时间 · 地区/注册/脱敏手机 · credits 余额 ·
+  不可用模型。SIWC 上游仍不提供额度与缓存（见上表）。

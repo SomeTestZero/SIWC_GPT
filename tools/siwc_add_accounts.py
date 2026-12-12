@@ -318,6 +318,8 @@ def main():
     ap.add_argument("--shots-dir", default="/work/shots")
     ap.add_argument("--proxy", help="optional proxy for browser traffic, e.g. socks5://host:port")
     ap.add_argument("--headed", action="store_true", help="needs a display (xvfb)")
+    ap.add_argument("--print-callback", action="store_true",
+                    help="print 'CALLBACK <url>' instead of submitting (gateway auto-relogin)")
     ap.add_argument("--delay", type=float, default=5.0, help="seconds between accounts")
     args = ap.parse_args()
 
@@ -357,6 +359,11 @@ def main():
                     page.goto(pend["authorize_url"], wait_until="domcontentloaded", timeout=60000)
                     cb = drive_login(page, email, password, secret, args.shots_dir,
                                      f"{tag}_a{attempt}", args.timeout, captured, mail_url)
+                    if args.print_callback:
+                        print(f"CALLBACK {cb}", flush=True)
+                        added.append({"email": email, "id": None})
+                        ok = True
+                        break
                     res = api(args.gateway, "/login/submit", key, {"callback_url": cb})
                     acct = res.get("account", {})
                     print(f"[{email}] ADDED id={acct.get('id')} status={acct.get('status')}", flush=True)

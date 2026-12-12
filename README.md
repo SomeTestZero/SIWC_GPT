@@ -73,6 +73,8 @@ API 请求使用 `Authorization: Bearer <网关密钥>`。这不是 OpenAI 官�
 | `SIWC_PROXY_HOST` | `127.0.0.1` | 代理监听地址；指定 IPv4 或 `localhost`，不支持通配监听 |
 | `SIWC_PROXY_PORT` | `8319` | 代理端口 |
 | `SIWC_PROXY_KEY` | 未设置 | 代理专用密钥；监听非回环地址时必填 |
+| `SIWC_QUOTA_INTERVAL` | `600` | Codex 额度自动探测间隔（秒） |
+| `SIWC_RELOGIN_FILES` | 见专题档 | 自动重登凭证文件列表（冒号分隔）；`SIWC_RELOGIN_WORKDIR`/`SIWC_RELOGIN_IMAGE` 同见专题档 |
 
 `credentials.json` 包含网关密钥、OAuth token 和运行状态；在 Linux 上应仅允许服务用户读取（`0600`）。`gateway.log`、`proxy.log` 和凭证备份也不应提交。旧部署的数据不会自动导入；如需迁移，应先备份，确保同一状态目录只有一个网关进程写入。
 

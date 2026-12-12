@@ -40,7 +40,10 @@ import ipaddress
 import json
 import logging
 import os
+import queue
 import secrets
+import shlex
+import subprocess
 import sys
 import threading
 import time
@@ -85,6 +88,12 @@ MODEL_KEEP = ("slug", "id", "display_name", "description", "context_window",
               "max_context_window", "supported_reasoning_levels",
               "default_reasoning_level", "input_modalities", "available_in_plans")
 LOGIN_TTL = 900                   # pending PKCE login lifetime (s)
+RELOGIN_PHRASES = ("session has ended", "please log in again")
+RELOGIN_IMAGE = os.getenv("SIWC_RELOGIN_IMAGE") or "mcr.microsoft.com/playwright/python:v1.66.0-jammy"
+RELOGIN_FILES = os.getenv("SIWC_RELOGIN_FILES") or "~/siwc-automation/accounts.txt:~/siwc-automation/codex_accounts.txt"
+RELOGIN_WORKDIR = os.getenv("SIWC_RELOGIN_WORKDIR") or "~/siwc-automation"
+QUOTA_EVERY = int(os.getenv("SIWC_QUOTA_INTERVAL") or 600)
+RELOGIN_QUEUE = queue.Queue()
 UPSTREAM_TIMEOUT = 300            # per-socket-read timeout for inference
 
 log = logging.getLogger("siwc")
@@ -113,6 +122,7 @@ def load_state():
     st.setdefault("rr_index", 0)  # Legacy key; now the preferred starting account.
     st.setdefault("accounts", [])
     st.setdefault("pending_logins", {})
+    st.setdefault("events", [])
     for a in st["accounts"]:
         a.setdefault("type", "siwc")
         a.setdefault("successes", max(0, a.get("requests", 0) - a.get("failures", 0)))
@@ -293,6 +303,7 @@ def acct_summary(a):
             "requests": a.get("requests", 0),
             "successes": a.get("successes", 0),
             "failures": a.get("failures", 0),
+            "quota_summary": (a.get("quota") or {}).get("summary"),
         }
 
 
@@ -303,6 +314,31 @@ def set_cooldown(a, secs, err):
         a["failures"] = a.get("failures", 0) + 1
         save_state()
     log.warning("account %s cooldown %ss: %s", a["id"], secs, err[:200])
+
+
+def record_event(kind, acct=None, email=None, msg=""):
+    """Persisted audit ring (last 200) + log line; shown in the admin UI."""
+    with LOCK:
+        ev = STATE.setdefault("events", [])
+        ev.append({"ts": now(), "kind": kind, "acct": acct, "email": email, "msg": msg[:300]})
+        del ev[:-200]
+        save_state()
+    log.info("event %s %s %s", kind, acct or "", msg[:200])
+
+
+def enqueue_relogin(a, reason, force=False):
+    with LOCK:
+        already = a.get("status") == "relogin"
+        if already and not force:
+            return
+        a["status"] = "relogin"
+        a["relogin_next_at"] = 0
+        if not already:
+            a["relogin_attempts"] = 0
+        save_state()
+    if not already or force:
+        record_event("relogin_queued", a["id"], a.get("email"), reason)
+        RELOGIN_QUEUE.put(a["id"])
 
 
 def note_success(a):
@@ -359,7 +395,7 @@ def refresh_account(a, force=False, stale_token=None):
         last_refresh = a.get("last_refresh")
     with refresh_lock:
         with LOCK:
-            if a.get("status") == "disabled":
+            if a.get("status") in ("disabled", "relogin"):
                 return False
             ttl = a.get("expires_at", 0) - now()
             if ttl > 0 and (last_refresh != a.get("last_refresh") or
@@ -424,12 +460,14 @@ def exchange_refresh(a):
             a["status"] = "disabled"
         save_state()
     log.warning("refresh %s failed: %s %s", a["id"], status, msg[:200])
+    if status == 401 and any(p in text.lower() for p in RELOGIN_PHRASES):
+        enqueue_relogin(a, f"refresh {status}: {msg[:120]}")
     return False
 
 
 def ensure_fresh(a):
     """True if account currently has a usable access_token (refreshing if near expiry)."""
-    if a.get("status") == "disabled":
+    if a.get("status") in ("disabled", "relogin"):
         return False
     if a.get("expires_at", 0) - now() > REFRESH_MARGIN:
         return True
@@ -494,7 +532,7 @@ def probe_quota(a):
     if not ensure_fresh(a):
         raise ApiError(503, f"{a['id']}: token unusable ({a.get('last_error', '')})")
     codex = a["type"] == "codex"
-    urls = (CHATGPT_API + "/wham/usage",) if codex else QUOTA_PROBES
+    urls = (CHATGPT_API + "/wham/usage", CHATGPT_API + "/me") if codex else QUOTA_PROBES
     out = {"checked_at": now(), "available": False, "sources": {}}
     for u in urls:
         try:
@@ -505,8 +543,6 @@ def probe_quota(a):
         if st == 200:
             try:
                 data = json.loads(body)
-                if codex:
-                    data = data.get("rate_limit") if isinstance(data, dict) else None
             except ValueError:
                 data = None
             out["sources"][u] = {"status": st, "data": data}
@@ -514,10 +550,45 @@ def probe_quota(a):
         else:
             text = body[:2000].decode("utf-8", "replace")
             out["sources"][u] = {"status": st, "error": err_message(text) or text[:150]}
+    if codex:
+        out["summary"] = codex_quota_summary(out["sources"])
     with LOCK:
         a["quota"] = out
         save_state()
     log.info("quota probe %s: available=%s", a["id"], out["available"])
+    return out
+
+
+def codex_quota_summary(sources):
+    """Compact display fields from wham/usage (rate limits, credits, models) + /me."""
+    rl = full = prof = None
+    for s in sources.values():
+        d = s.get("data")
+        if s.get("status") != 200 or not isinstance(d, dict):
+            continue
+        if isinstance(d.get("rate_limit"), dict):
+            full, rl = d, d["rate_limit"]
+        elif d.get("object") == "user":
+            prof = d
+    if not rl:
+        return None
+
+    def win(w):
+        w = w or {}
+        return {"used_percent": w.get("used_percent"), "reset_at": w.get("reset_at"),
+                "window_seconds": w.get("limit_window_seconds")}
+
+    out = {"plan": full.get("plan_type"), "limit_reached": rl.get("limit_reached"),
+           "allowed": rl.get("allowed"),
+           "primary": win(rl.get("primary_window")), "secondary": win(rl.get("secondary_window")),
+           "credits_balance": (full.get("credits") or {}).get("balance"),
+           "models_unavailable": sorted(m for m, v in (full.get("model_usage") or {}).items()
+                                        if not v.get("available"))}
+    if prof:
+        phone = prof.get("phone_number") or ""
+        out["profile"] = {"name": prof.get("name"), "country": prof.get("country"),
+                          "region": prof.get("region"), "created": prof.get("created"),
+                          "phone": phone[:3] + "****" + phone[-4:] if len(phone) > 7 else phone}
     return out
 
 
@@ -617,7 +688,7 @@ def login_new(account_type="siwc"):
     }
 
 
-def login_submit(callback_url):
+def login_submit(callback_url, replace_id=None):
     if not isinstance(callback_url, str) or not callback_url.strip():
         raise ApiError(400, "callback_url required")
     try:
@@ -655,9 +726,41 @@ def login_submit(callback_url):
         t = json.loads(body)
     except ValueError:
         raise ApiError(502, "invalid token endpoint response") from None
-    a = new_account(t, cid, pending.get("device"), account_type=account_type)
+    a = (replace_account_tokens(replace_id, t, cid, pending.get("device"), account_type)
+         if replace_id else new_account(t, cid, pending.get("device"), account_type=account_type))
     fetch_models(a)
     return {"ok": True, "account": acct_summary(a)}
+
+
+def replace_account_tokens(acct_id, t, client_id, device, account_type):
+    """In-place token swap for automated relogin; keeps id, counters and quota."""
+    tmp = {"tokens": {k: t[k] for k in TOKEN_FIELDS if k in t}}
+    refresh_identity(tmp)
+    with LOCK:
+        a = next((x for x in STATE["accounts"] if x["id"] == acct_id), None)
+        if a is None:
+            raise ApiError(404, f"account not found: {acct_id}")
+        if a["type"] != account_type:
+            raise ApiError(409, "relogin type mismatch")
+        same = (tmp.get("account_id") and tmp.get("account_id") == a.get("account_id")) or \
+               (tmp.get("email") and tmp.get("email") == a.get("email"))
+        if not same:
+            raise ApiError(409, "relogin identity does not match account")
+        a["tokens"] = tmp["tokens"]
+        a["client_id"] = client_id
+        if account_type != "codex":
+            a["device"] = device or a.get("device") or str(uuid.uuid4())
+        a["expires_at"] = token_expiry(t)
+        a["status"] = "ok"
+        a["cooldown_until"] = 0
+        a["last_error"] = ""
+        a["last_refresh"] = now()
+        a.pop("relogin_next_at", None)
+        a.pop("relogin_attempts", None)
+        refresh_identity(a)
+        save_state()
+    log.info("account relogin: %s (%s)", acct_id, account_type)
+    return a
 
 
 # ---------------------------------------------------------------- upstream inference
@@ -704,7 +807,7 @@ def open_upstream(payload):
     last_err = "no usable accounts (all disabled or cooling down)"
     tried = 0
     for a in order:
-        if a.get("status") == "disabled" or a.get("cooldown_until", 0) > now():
+        if a.get("status") in ("disabled", "relogin") or a.get("cooldown_until", 0) > now():
             continue
         tried += 1
         for attempt in (1, 2):
@@ -1048,6 +1151,7 @@ h1,h2,h3,p{margin:0}h1{font-size:clamp(24px,4vw,36px);letter-spacing:-.03em}h2{f
 .account{border-top:3px solid #528ded}.account[data-type="codex"]{border-top-color:#a68af5}
 .identity h3,.identity p,.facts dd{overflow-wrap:anywhere}
 .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:#283750;color:#c5d3e5;white-space:nowrap}
+.badge.relogin{background:#5a3a1e;color:#ffd9a0}
 .siwc{background:#183b63;color:#a5d2ff}.codex{background:#392c60;color:#dcc9ff}.plan{background:#203d46;color:#a5e1df}
 .ok{background:#193c31;color:var(--green)}.cool{background:#43371c;color:#ffda8f}.expired{background:#482734;color:var(--red)}
 .facts{display:grid;grid-template-columns:minmax(85px,auto) minmax(0,1fr);gap:5px 10px;margin:0;font-size:13px}
@@ -1089,6 +1193,8 @@ code{background:#0b1424;padding:2px 5px;border-radius:4px;font-size:12px}
 <div class="section-head"><h2>账号池</h2><span class="kv">轮换 · 自动续期</span></div>
 <div id="overview" class="overview"></div>
 <div id="accounts" class="grid"><p class="card kv">鉴权后查看账号。</p></div>
+<div class="section-head"><h2>事件</h2><span class="kv">自动重登 / 审计留存 · 最近 20 条</span></div>
+<div id="events" class="card kv">鉴权后查看事件。</div>
 <div class="section-head"><h2>添加账号</h2><span class="kv">浏览器授权 · 15 分钟有效</span></div>
 <div class="card stack">
   <div class="row">
@@ -1149,6 +1255,7 @@ function clearData(){
   $("accounts").innerHTML='<p class="card kv">鉴权后查看账号。</p>';
   $("modelrows").innerHTML='<tr><td colspan="6" class="kv">鉴权后查看模型。</td></tr>';
   $("proxyinfo").textContent="可选服务，默认仅本机可用。";
+  $("events").textContent="鉴权后查看事件。";
 }
 async function load(){
   const rev=++REV;
@@ -1159,15 +1266,19 @@ async function load(){
   }catch(e){if(rev!==REV)return;if(e.status===401)clearData();$("keystat").textContent="连接失败："+e.message;}
 }
 function renderQuota(a,open){
-  const q=a.quota,headers=a.rate_limits?.headers;
+  const q=a.quota,s=q?.summary,headers=a.rate_limits?.headers;
   const viaProbe=q?.available,viaHeaders=headers&&Object.keys(headers).length;
   if(!viaProbe&&!viaHeaders)return `<p class="quota kv">上游未提供额度${q?.checked_at?" · 已探测 "+fmtTime(q.checked_at):""}</p>`;
   const data=viaProbe?q.sources:headers;
-  const rate=a.type==="codex"&&viaProbe?Object.values(q.sources).find(s=>s.status===200)?.data:null;
-  const windows=[["主窗口",rate?.primary_window],["次窗口",rate?.secondary_window]];
-  const used=windows.filter(([,w])=>Number.isFinite(w?.used_percent)).map(([label,w])=>`${label}已用 ${w.used_percent}%`);
-  return `<details class="quota kv"${open?" open":""}><summary>${used.length?used.join(" · "):"查看上游额度数据"}</summary>
-    <pre>${esc(JSON.stringify(data,null,2))}</pre>${viaProbe?"探测于 "+fmtTime(q.checked_at):"上游响应头 · "+fmtTime(a.rate_limits.at)}</details>`;
+  const bits=[];
+  if(Number.isFinite(s?.primary?.used_percent))bits.push(`5h 已用 ${s.primary.used_percent}%`);
+  if(Number.isFinite(s?.secondary?.used_percent))bits.push(`7d 已用 ${s.secondary.used_percent}%`);
+  if(s?.limit_reached)bits.push("⚠ 已达上限");
+  const reset=s?.primary?.reset_at?` · 5h 重置于 ${fmtTime(s.primary.reset_at)}`:"";
+  const prof=s?.profile?`<p class="kv">${esc(s.profile.name||"")} · ${esc(s.profile.country||"")}${s.profile.region?" / "+esc(s.profile.region):""} · 注册 ${fmtTime(s.profile.created)}${s.profile.phone?" · "+esc(s.profile.phone):""}</p>`:"";
+  const extra=s?`<p class="kv">credits 余额 ${esc(s.credits_balance??"—")}${s.models_unavailable?.length?" · 不可用模型: "+esc(s.models_unavailable.join(", ")):""}</p>`:"";
+  return `<details class="quota kv"${open?" open":""}><summary>${bits.length?bits.join(" · ")+reset:"查看上游额度数据"}</summary>
+    ${prof}${extra}<pre>${esc(JSON.stringify(data,null,2))}</pre>${viaProbe?"探测于 "+fmtTime(q.checked_at):"上游响应头 · "+fmtTime(a.rate_limits.at)}</details>`;
 }
 function render(d){
   DATA=d;const codex=d.accounts.filter(a=>a.type==="codex").length;
@@ -1193,6 +1304,7 @@ function render(d){
       <div class="row"><button data-act="refresh"${busy}>强制续期</button>
         <button class="ghost" data-act="toggle"${busy}>${disabled?"启用":"禁用"}</button>
         <button class="ghost" data-act="quota"${busy}>刷新额度</button>
+        <button class="ghost" data-act="relogin"${busy}>重新登录</button>
         <button class="danger" data-act="remove"${busy}>删除</button></div>
       ${renderQuota(a,open.has(a.id))}</article>`;
   }).join("")||'<p class="card kv">暂无账号，请在下方添加。</p>';
@@ -1200,6 +1312,7 @@ function render(d){
     <td>${fmtNum(m.context_window)}</td><td>${fmtNum(m.max_context_window)}</td>
     <td>${esc((m.supported_reasoning_levels||[]).map(x=>x.effort).join(" / ")||"—")}</td>
     <td>${esc((m.available_in_plans||[]).join(", ")||"—")}</td></tr>`).join("")||'<tr><td colspan="6" class="kv">暂无模型缓存。</td></tr>';
+  $("events").innerHTML=(d.events||[]).map(e=>`<div>${fmtTime(e.ts)} · <b>${esc(e.kind)}</b> · ${esc(e.acct||"")} ${esc(e.email||"")} · ${esc(e.msg||"")}</div>`).join("")||"暂无事件。";
   $("proxyinfo").innerHTML=`配置地址 <code>${esc(d.proxy)}</code> · 可选 HTTP CONNECT 代理（需单独启动）；HTTPS 端到端加密。`;
   tick();
 }
@@ -1208,7 +1321,7 @@ function tick(){
   const t=Date.now()/1000+OFF;let ready=0;
   $("accounts").querySelectorAll(".account").forEach((card,i)=>{
     const a=DATA.accounts[i],ttl=a.expires_at-t,cool=a.cooldown_until-t;
-    const [cls,label]=a.status==="disabled"?["","已停用"]:cool>0?["cool","冷却 "+fmtDur(cool)]:ttl<=0?["expired","Token 已过期"]:["ok","健康"];
+    const [cls,label]=a.status==="disabled"?["","已停用"]:a.status==="relogin"?["relogin","待重登"]:cool>0?["cool","冷却 "+fmtDur(cool)]:ttl<=0?["expired","Token 已过期"]:["ok","健康"];
     if(cls==="ok")ready++;
     const status=card.querySelector("[data-health]");status.className="badge "+cls;status.textContent=label;
     card.querySelector("[data-exp]").textContent=ttl>0?fmtDur(ttl):"已过期";
@@ -1220,6 +1333,7 @@ $("accounts").addEventListener("click",async e=>{
   const card=btn.closest(".account"),id=card.dataset.account,kind=btn.dataset.act;
   const a=DATA?.accounts.find(x=>x.id===id);if(!a||BUSY.has(id))return;
   if(kind==="remove"&&!confirm("确认删除账号 "+id+"？凭证将从网关删除。"))return;
+  if(kind==="relogin"&&!confirm("确认重新登录 "+id+"？将自动跑浏览器授权并原地替换 token。"))return;
   BUSY.add(id);card.querySelectorAll("button").forEach(b=>b.disabled=true);
   try{
     const enabled=a.status==="disabled", path=kind==="quota"?"/admin/quota":"/accounts/"+kind;
@@ -1228,6 +1342,7 @@ $("accounts").addEventListener("click",async e=>{
     if(kind==="toggle")msg(id+(enabled?" 已启用":" 已禁用"),true);
     if(kind==="quota")msg(id+" · "+(r.quota?.available?"已获取额度数据":"上游未提供额度"),true);
     if(kind==="remove")msg(id+" 已删除",true);
+    if(kind==="relogin")msg(id+" 已加入重登队列（后台自动执行，见事件面板）",true);
   }catch(e){msg(e.message,false);}finally{BUSY.delete(id);if(DATA)render(DATA);load();}
 });
 function setLoginType(){
@@ -1366,7 +1481,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/v1/responses":
                 self.handle_responses(body)
             elif path == "/login/submit":
-                self._send(200, login_submit(body.get("callback_url", "")))
+                self._send(200, login_submit(body.get("callback_url", ""), body.get("replace_id")))
             elif path == "/accounts/import":
                 self._send(200, import_account(body))
             elif path == "/accounts/refresh":
@@ -1387,6 +1502,10 @@ class Handler(BaseHTTPRequestHandler):
                 log.info("account %s %s via API", a["id"],
                          "enabled" if enabled else "disabled")
                 self._send(200, {"ok": True, "account": acct_summary(a)})
+            elif path == "/accounts/relogin":
+                a = find_account(body.get("id"))
+                enqueue_relogin(a, "manual", force=True)
+                self._send(200, {"ok": True, "status": a["status"]})
             elif path == "/admin/quota":
                 a = find_account(body.get("id"))
                 q = probe_quota(a)
@@ -1569,6 +1688,7 @@ def admin_status():
                               models_fetched_at=a.get("models_fetched_at", 0),
                               rate_limits=a.get("rate_limits"),
                               quota=a.get("quota")) for a in accts],
+            "events": list(reversed(STATE.get("events", [])[-20:])),
             "models": aggregate_catalog(accts),
         }
 
@@ -1595,6 +1715,130 @@ def refresh_loop():
         except Exception:
             log.exception("refresh loop error")
         time.sleep(REFRESH_CHECK_EVERY)
+
+
+# ---------------------------------------------------------------- relogin / quota workers
+
+def find_relogin_secrets(email):
+    if not email:
+        return None
+    for path in RELOGIN_FILES.split(":"):
+        try:
+            with open(os.path.expanduser(path.strip()), encoding="utf-8") as f:
+                for line in f:
+                    p = [x.strip() for x in line.strip().split("----")]
+                    if len(p) >= 3 and p[0] == email:
+                        return (p[0], p[1], p[2], p[3] if len(p) > 3 else None)
+        except OSError:
+            continue
+    return None
+
+
+def run_relogin_browser(a, secrets):
+    """Drive tools/siwc_add_accounts.py in docker; return the callback URL or None."""
+    work = os.path.expanduser(RELOGIN_WORKDIR)
+    if not os.path.exists(os.path.join(work, "siwc_add_accounts.py")):
+        log.warning("relogin: script missing in %s", work)
+        return None
+    name = f".relogin-{uuid.uuid4().hex}.txt"
+    tmp = os.path.join(work, name)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("----".join(x for x in secrets if x) + "\n")
+        os.chmod(tmp, 0o600)
+        pylibs = os.path.expanduser(
+            f"~/.local/lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages")
+        argv = ["docker", "run", "--rm", "--network", "host",
+                "-v", f"{pylibs}:/pylibs:ro", "-v", f"{work}:/work",
+                "-v", f"{BASE_DIR}:/data:ro", "-e", "HOME=/tmp",
+                "-e", "PYTHONPATH=/pylibs", "--user", f"{os.getuid()}:{os.getgid()}",
+                RELOGIN_IMAGE, "python3", "/work/siwc_add_accounts.py",
+                "--accounts", f"/work/{name}", "--type", a["type"],
+                "--only", secrets[0], "--print-callback", "--attempts", "1"]
+        # systemd user services may lack the docker supplementary group; sg
+        # resolves membership from /etc/group (SupplementaryGroups= needs root).
+        argv = ["sg", "docker", "-c", shlex.join(argv)]
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=480)
+        for ln in r.stdout.splitlines():
+            if ln.startswith("CALLBACK "):
+                return ln[len("CALLBACK "):].strip()
+        log.warning("relogin browser %s: no callback (rc=%s) %s", a["id"], r.returncode,
+                    (r.stdout + r.stderr)[-300:])
+    except Exception as e:
+        log.warning("relogin browser %s error: %s", a["id"], e)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+    return None
+
+
+def repair_account(acct_id):
+    with LOCK:
+        a = next((x for x in STATE["accounts"] if x["id"] == acct_id), None)
+    if a is None or a.get("status") != "relogin":
+        return
+    delay = a.get("relogin_next_at", 0) - now()
+    if delay > 0:
+        threading.Timer(delay, lambda: RELOGIN_QUEUE.put(acct_id)).start()
+        return
+    secrets = find_relogin_secrets(a.get("email"))
+    if not secrets:
+        record_event("relogin_nosecrets", a["id"], a.get("email"),
+                     f"no credentials in {RELOGIN_FILES}")
+        with LOCK:
+            a["relogin_next_at"] = now() + 3600
+            save_state()
+        threading.Timer(3600, lambda: RELOGIN_QUEUE.put(acct_id)).start()
+        return
+    with LOCK:
+        a["relogin_attempts"] = a.get("relogin_attempts", 0) + 1
+        attempts = a["relogin_attempts"]
+        save_state()
+    record_event("relogin_start", a["id"], a.get("email"), f"attempt {attempts}")
+    cb = run_relogin_browser(a, secrets)
+    backoff = min(3600, 300 * 2 ** (attempts - 1))
+    if not cb:
+        with LOCK:
+            a["relogin_next_at"] = now() + backoff
+            save_state()
+        record_event("relogin_retry", a["id"], a.get("email"), f"next attempt in {backoff}s")
+        threading.Timer(backoff, lambda: RELOGIN_QUEUE.put(acct_id)).start()
+        return
+    try:
+        login_submit(cb, replace_id=acct_id)
+    except ApiError as e:
+        with LOCK:
+            a["relogin_next_at"] = now() + backoff
+            save_state()
+        record_event("relogin_retry", a["id"], a.get("email"),
+                     f"{e.message[:120]}; next in {backoff}s")
+        threading.Timer(backoff, lambda: RELOGIN_QUEUE.put(acct_id)).start()
+        return
+    record_event("relogin_ok", acct_id, a.get("email"), "tokens replaced in place")
+
+
+def relogin_loop():
+    while True:
+        acct_id = RELOGIN_QUEUE.get()
+        try:
+            repair_account(acct_id)
+        except Exception:
+            log.exception("relogin worker error for %s", acct_id)
+
+
+def quota_loop():
+    while True:
+        time.sleep(QUOTA_EVERY)
+        with LOCK:
+            accts = [a for a in STATE["accounts"] if a["type"] == "codex"
+                     and a.get("status") not in ("disabled", "relogin")]
+        for a in accts:
+            try:
+                probe_quota(a)
+            except Exception as e:
+                log.warning("quota loop %s: %s", a["id"], e)
 
 
 # ---------------------------------------------------------------- serve / CLI
@@ -1628,6 +1872,8 @@ def serve():
         sys.exit(1)
     httpd.daemon_threads = True
     threading.Thread(target=refresh_loop, daemon=True, name="refresh").start()
+    threading.Thread(target=relogin_loop, daemon=True, name="relogin").start()
+    threading.Thread(target=quota_loop, daemon=True, name="quota").start()
     print(f"SIWC gateway listening on http://{BIND_HOST}:{PORT}", flush=True)
     print(f"Admin UI: http://{BIND_HOST}:{PORT}/ (API key auth)", flush=True)
     print(f"Credentials: {CRED_PATH}", flush=True)
