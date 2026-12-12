@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import unittest
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -125,6 +126,15 @@ class GatewayTests(unittest.TestCase):
             with self.assertRaisesRegex(gw.ApiError, 'missing chatgpt_account_id'):
                 gw.import_account({'type': 'codex', 'access_token': 'at', 'refresh_token': 'rt'})
 
+    def test_codex_headers_carry_stable_session_id_for_prompt_cache(self):
+        codex = gw.new_account(tokens('cache-acct'), 'codex-client', None, account_type='codex')
+        siwc = gw.new_account(tokens('siwc-acct'), 'oaiapp_x', None, account_type='siwc')
+        h1, h2 = gw.upstream_headers(codex), gw.upstream_headers(codex)
+        self.assertEqual(h1['session_id'], h2['session_id'])
+        self.assertEqual(h1['session_id'],
+                         str(uuid.uuid5(uuid.NAMESPACE_URL, 'siwc-gateway:' + codex['id'])))
+        self.assertNotIn('session_id', gw.upstream_headers(siwc))
+
     def test_refresh_persists_rotated_token_and_preserves_unrotated(self):
         codex = gw.new_account(tokens(), gw.CODEX_CLIENT_ID, account_type='codex')
         siwc = gw.new_account(tokens(), 'oaiapp_test')
@@ -167,7 +177,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(gw.acct_summary(codex)['models_source'], 'siwc')
         self.assertEqual(gw.aggregate_catalog([codex, siwc])[0]['context_window'], 256000)
 
-    def test_mixed_accounts_stick_after_success_and_failover(self):
+    def test_codex_first_sticky_and_fallback_to_siwc(self):
         first = gw.new_account(tokens(), 'oaiapp_test', acct_id='acct1')
         gw.new_account(tokens(), gw.CODEX_CLIENT_ID, acct_id='acct3', account_type='codex')
         event = {'type': 'response.completed', 'response': {'output': [
@@ -177,7 +187,7 @@ class GatewayTests(unittest.TestCase):
 
         def get(req, timeout):
             calls.append(req)
-            if rate_limited and req.full_url.startswith(gw.API_BASE):
+            if rate_limited and req.full_url.startswith(gw.CODEX_API):
                 raise HTTPError(req.full_url, 429, 'rate limited', {'Retry-After': '20'}, io.BytesIO(b'test 429'))
             return sse_response(event)
 
@@ -192,24 +202,30 @@ class GatewayTests(unittest.TestCase):
 
         stamp = gw.now()
         with patch.object(gw.urllib.request, 'urlopen', side_effect=get), patch.object(gw, 'now', return_value=stamp):
-            check_account('acct1')
-            check_account('acct1')
-            rate_limited = True
+            # Codex wins even though rr_index points at the siwc account.
             check_account('acct3')
-            self.assertEqual(first['cooldown_until'], stamp + 20)
-            self.assertEqual(gw.load_state()['rr_index'], 1)
-            # The old account recovering does not steal traffic back from the new one.
+            check_account('acct3')
+            rate_limited = True
+            check_account('acct1')
+            self.assertEqual(first['cooldown_until'], 0)
+            codex_acct = gw.find_account('acct3')
+            self.assertEqual(codex_acct['cooldown_until'], stamp + 20)
+            self.assertEqual(gw.load_state()['rr_index'], 0)
+            # While codex cools, siwc stays sticky.
+            check_account('acct1')
+            # Recovered codex takes traffic back: cache lives there.
             rate_limited = False
-            first['cooldown_until'] = 0
+            codex_acct['cooldown_until'] = 0
             check_account('acct3')
 
-        self.assertEqual(len(calls), 5)
-        for req, codex in zip(calls, (False, False, False, True, True)):
+        self.assertEqual(len(calls), 6)
+        for req, codex in zip(calls, (True, True, True, False, False, True)):
             self.assertEqual(req.full_url, (gw.CODEX_API if codex else gw.API_BASE) + '/responses')
             headers = {k.lower(): v for k, v in req.header_items()}
             self.assertEqual(headers.get('chatgpt-account-id'), 'test-account' if codex else None)
             self.assertEqual(headers.get('user-agent'), 'codex_cli_rs/0.50.0' if codex else None)
             self.assertEqual(headers.get('originator'), 'codex_cli_rs' if codex else None)
+            self.assertEqual(bool(headers.get('session_id')), codex)
             self.assertEqual(json.loads(req.data)['reasoning'], {'effort': 'low'})
             self.assertNotIn('reasoning_effort', json.loads(req.data))
 

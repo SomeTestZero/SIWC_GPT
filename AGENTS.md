@@ -18,6 +18,7 @@ SIWC Gateway 把自用的 SIWC / Codex OAuth 账号接入 OpenAI 兼容 API；�
 ## 去哪找细节
 
 - `README.md` — 启动、账号接入与配置。
+- `docs/account-automation.md` — 批量加账号自动化（SIWC/Codex）与上游提示词缓存结论。
 - `deploy/systemd/` — 新部署可用的通用服务模板。
 
 ## 维护规则（给 AI agent）

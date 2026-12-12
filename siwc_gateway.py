@@ -2,7 +2,8 @@
 """SIWC Gateway — SIWC and Codex OAuth accounts -> OpenAI-compatible API.
 
 Zero dependencies (Python stdlib only), single file, self-contained.
-Binds to loopback by default. Sticky account selection + failover + auto token refresh.
+Binds to loopback by default. Codex-first account selection (prompt cache),
+sticky within type + failover + auto token refresh.
 
 HTTP endpoints (all require "Authorization: Bearer <api_key>" or ?key=<api_key>,
 except /health and the / admin page HTML itself):
@@ -239,7 +240,13 @@ def upstream_headers(a):
         headers = {"Authorization": "Bearer " + a["tokens"]["access_token"]}
         if a["type"] == "codex":
             headers.update({"chatgpt-account-id": a["account_id"], "originator": "codex_cli_rs",
-                            "User-Agent": "codex_cli_rs/" + CODEX_VERSION})
+                            "User-Agent": "codex_cli_rs/" + CODEX_VERSION,
+                            # Codex backend keys prompt cache by this header, not by the
+                            # body prompt_cache_key; a stable per-account session lets
+                            # repeated prefixes hit cache across requests (measured:
+                            # cached_tokens 0 without it, 4096 with it on a 4k prefix).
+                            "session_id": str(uuid.uuid5(uuid.NAMESPACE_URL,
+                                                         "siwc-gateway:" + a["id"]))})
         return headers
 
 
@@ -670,14 +677,24 @@ def sse_events(resp):
 
 
 def open_upstream(payload):
-    """Reuse the preferred account for prompt caching, with failover to the next usable one."""
+    """Codex-first pick (its upstream honors prompt cache via session_id), sticky
+    within each type, failover across types and accounts."""
     with LOCK:
         full = list(STATE["accounts"])
         if not full:
             raise ApiError(503, "no accounts configured; use /login/new or /accounts/import",
                            "no_accounts")
         i = STATE.get("rr_index", 0) % len(full)
-        order = full[i:] + full[:i]
+        anchor = full[i]
+
+    def rot(group):
+        if not group:
+            return []
+        j = next((k for k, a in enumerate(group) if a is anchor), 0)
+        return group[j:] + group[:j]
+
+    order = rot([a for a in full if a["type"] == "codex"]) + \
+        rot([a for a in full if a["type"] != "codex"])
     if "reasoning_effort" in payload:
         payload = dict(payload)
         effort = payload.pop("reasoning_effort")

@@ -48,6 +48,8 @@ API 请求使用 `Authorization: Bearer <网关密钥>`。这不是 OpenAI 官�
 
 也可以用 CLI：`login-new`（默认 SIWC）、`login-new --type codex`、`login-submit`、`import`、`status`、`refresh`、`remove`，具体参数见 `python3 siwc_gateway.py --help`。从已有 JSON 导入时，`access_token` 和 `refresh_token` 可以在顶层或放入 `tokens` 对象内；SIWC 还需该账号签发的 `client_id`，Codex 则需要包含 `chatgpt_account_id` 的 `id_token`。网关更新自己的状态文件，不会回写导入源文件。
 
+批量接入用 `tools/siwc_add_accounts.py`（`--type siwc|codex`）：在网关主机上以 Playwright Docker 镜像自动完成登录、TOTP/邮箱验证码与回调提交，每账号使用全新浏览器上下文以规避上游设备数限制。账号文件格式（`email----密码----TOTP密钥[----邮箱取码URL]`）、运行示例与上游缓存结论见 `docs/account-automation.md`；凭证文件放在仓库外。
+
 | 端点 | 用途 |
 | --- | --- |
 | `GET /v1/models` | 去重后的账号模型目录；回退目录不代表每个账号都有相应权限 |
@@ -55,7 +57,7 @@ API 请求使用 `Authorization: Bearer <网关密钥>`。这不是 OpenAI 官�
 | `POST /v1/responses` | Responses 转发；发往上游时使用 SSE 且设置 `store:false` |
 | `GET /status`、`GET /admin/status` | 账号状态及管理页数据 |
 
-网关优先复用当前可用的账号，不再每次请求轮换，以便复用上游的提示词缓存。当前账号被禁用、处于冷却或连接上游时遇到可切换的失败（如限流），网关会尝试下一个可用账号。如果解析上游响应时才识别到失败，网关不会重放该请求，而是让下一次请求尝试换账号；遇到额度耗尽则把原账号冷却 10 分钟。Responses 的流式直通不解析事件内容。
+网关优先使用 Codex 账号（其上游经 `session_id` 头支持提示词缓存，SIWC 订阅通道无缓存），同类型内粘性复用当前账号以便命中缓存；当前账号被禁用、处于冷却或连接上游时遇到可切换的失败（如限流），网关会尝试下一个可用账号，Codex 全部不可用时回退 SIWC。如果解析上游响应时才识别到失败，网关不会重放该请求，而是让下一次请求尝试换账号；遇到额度耗尽则把原账号冷却 10 分钟。Responses 的流式直通不解析事件内容。
 
 后台在 access token 到期前续期。如上游返回新的 refresh token，会原子更新凭证文件。上游不提供额度时，管理页不会拿本地请求计数冒充剩余额度。
 
