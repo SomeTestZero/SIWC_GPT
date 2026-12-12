@@ -189,6 +189,8 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(s['primary']['reset_at'], 1797103496)
         self.assertEqual(s['secondary']['used_percent'], 2)
         self.assertEqual(s['models_unavailable'], ['gpt-6-sol'])
+        self.assertEqual([m['id'] for m in s['models'] if not m['available']], ['gpt-6-sol'])
+        self.assertFalse(s['spend_reached'])
         self.assertEqual(s['profile']['phone'], '+18****6016')
         self.assertEqual(s['profile']['country'], 'US')
         self.assertEqual(gw.acct_summary(a)['quota_summary']['primary']['used_percent'], 12)

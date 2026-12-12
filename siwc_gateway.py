@@ -583,11 +583,17 @@ def codex_quota_summary(sources):
            "primary": win(rl.get("primary_window")), "secondary": win(rl.get("secondary_window")),
            "credits_balance": (full.get("credits") or {}).get("balance"),
            "models_unavailable": sorted(m for m, v in (full.get("model_usage") or {}).items()
-                                        if not v.get("available"))}
+                                        if not v.get("available")),
+           "models": [{"id": m, "available": bool(v.get("available")),
+                       "available_at": v.get("available_at")}
+                      for m, v in sorted((full.get("model_usage") or {}).items())],
+           "spend_reached": bool((full.get("spend_control") or {}).get("reached")),
+           "reset_credits": (full.get("rate_limit_reset_credits") or {}).get("available_count") or 0}
     if prof:
         phone = prof.get("phone_number") or ""
         out["profile"] = {"name": prof.get("name"), "country": prof.get("country"),
                           "region": prof.get("region"), "created": prof.get("created"),
+                          "email_domain_type": prof.get("email_domain_type"),
                           "phone": phone[:3] + "****" + phone[-4:] if len(phone) > 7 else phone}
     return out
 
@@ -1168,6 +1174,19 @@ textarea{display:block;width:100%;resize:vertical}#key{flex:1;min-width:min(100%
 .kv{color:var(--muted);font-size:12px}.err{color:var(--red);font-size:12px;overflow-wrap:anywhere}
 .msg{font-size:13px;overflow-wrap:anywhere}.msg.good{color:var(--green)}.msg.bad{color:var(--red)}#msg:not(:empty){margin:8px 0}
 .quota{border-top:1px solid var(--line);padding-top:8px}.quota summary{cursor:pointer}
+.quota-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px;margin:8px 0}
+.win{background:#0b1424;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.win h4{margin:0 0 8px;font-size:13px;font-weight:600;color:var(--ink);display:flex;justify-content:space-between;gap:8px}
+.win h4 b{color:var(--blue)}
+.bar{height:8px;border-radius:999px;background:#22334c;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--green);border-radius:999px;transition:width .4s}
+.bar i.warn{background:#ffda8f}.bar i.hot{background:var(--red)}
+.win p{margin:8px 0 0}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}
+.chip{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12px;background:#22334c;color:var(--muted);border:1px solid var(--line)}
+.chip.ok{background:#193c31;color:var(--green);border-color:transparent}
+.chip.hot{background:#482734;color:var(--red);border-color:transparent}
+.profline{margin:6px 0}.quota .raw{margin-top:6px}
 pre{background:#0b1424;padding:8px;border-radius:6px;overflow:auto;font-size:12px;max-height:220px}
 .table-card{overflow:auto;padding:0}table{border-collapse:collapse;width:100%;font-size:13px}
 td,th{padding:8px 12px;text-align:left}th{color:var(--muted);background:#17253b}tbody tr+tr{border-top:1px solid var(--line)}
@@ -1265,20 +1284,36 @@ async function load(){
     OFF=d.time-Date.now()/1000;$("keystat").textContent="✓ 已鉴权";render(d);
   }catch(e){if(rev!==REV)return;if(e.status===401)clearData();$("keystat").textContent="连接失败："+e.message;}
 }
+function winCard(label,w){
+  if(!w||!Number.isFinite(w.used_percent))return "";
+  const pct=Math.max(0,Math.min(100,w.used_percent));
+  const cls=pct>=90?"hot":pct>=60?"warn":"";
+  return `<div class="win"><h4><span>${label}</span><b>${pct}%</b></h4>
+    <div class="bar"><i class="${cls}" style="width:${pct}%"></i></div>
+    <p class="kv">窗口 ${w.window_seconds?fmtDur(w.window_seconds):"—"} · <span data-reset="${w.reset_at||0}"></span></p></div>`;
+}
 function renderQuota(a,open){
   const q=a.quota,s=q?.summary,headers=a.rate_limits?.headers;
   const viaProbe=q?.available,viaHeaders=headers&&Object.keys(headers).length;
   if(!viaProbe&&!viaHeaders)return `<p class="quota kv">上游未提供额度${q?.checked_at?" · 已探测 "+fmtTime(q.checked_at):""}</p>`;
   const data=viaProbe?q.sources:headers;
-  const bits=[];
-  if(Number.isFinite(s?.primary?.used_percent))bits.push(`5h 已用 ${s.primary.used_percent}%`);
-  if(Number.isFinite(s?.secondary?.used_percent))bits.push(`7d 已用 ${s.secondary.used_percent}%`);
-  if(s?.limit_reached)bits.push("⚠ 已达上限");
-  const reset=s?.primary?.reset_at?` · 5h 重置于 ${fmtTime(s.primary.reset_at)}`:"";
-  const prof=s?.profile?`<p class="kv">${esc(s.profile.name||"")} · ${esc(s.profile.country||"")}${s.profile.region?" / "+esc(s.profile.region):""} · 注册 ${fmtTime(s.profile.created)}${s.profile.phone?" · "+esc(s.profile.phone):""}</p>`:"";
-  const extra=s?`<p class="kv">credits 余额 ${esc(s.credits_balance??"—")}${s.models_unavailable?.length?" · 不可用模型: "+esc(s.models_unavailable.join(", ")):""}</p>`:"";
-  return `<details class="quota kv"${open?" open":""}><summary>${bits.length?bits.join(" · ")+reset:"查看上游额度数据"}</summary>
-    ${prof}${extra}<pre>${esc(JSON.stringify(data,null,2))}</pre>${viaProbe?"探测于 "+fmtTime(q.checked_at):"上游响应头 · "+fmtTime(a.rate_limits.at)}</details>`;
+  if(!s)return `<details class="quota kv"${open?" open":""}><summary>查看上游额度数据</summary><pre>${esc(JSON.stringify(data,null,2))}</pre>${viaProbe?"探测于 "+fmtTime(q.checked_at):"上游响应头 · "+fmtTime(a.rate_limits.at)}</details>`;
+  const chips=[`<span class="chip">${esc(s.plan||a.plan||"套餐未知")}</span>`,
+    s.limit_reached?`<span class="chip hot">已达上限</span>`:`<span class="chip ok">额度可用</span>`,
+    `<span class="chip">credits ${esc(s.credits_balance??"0")}</span>`];
+  if(s.allowed===false)chips.push(`<span class="chip hot">上游禁用</span>`);
+  if(s.spend_reached)chips.push(`<span class="chip hot">消费上限</span>`);
+  if(s.reset_credits)chips.push(`<span class="chip">重置卡 ${s.reset_credits}</span>`);
+  const models=(s.models||[]).map(m=>`<span class="chip ${m.available?"ok":"hot"}"${m.available_at?` title="可用起 ${fmtTime(m.available_at)}"`:""}>${esc(m.id)}${m.available?"":" · 不可用"}</span>`).join("");
+  const p=s.profile;
+  const prof=p?`<p class="kv profline">${esc(p.name||"—")} · ${esc(p.country||"")}${p.region?" / "+esc(p.region):""} · 注册 ${fmtTime(p.created)}${p.phone?" · "+esc(p.phone):""}${p.email_domain_type?" · 邮箱 "+esc(p.email_domain_type):""}</p>`:"";
+  return `<div class="quota">
+    <div class="quota-grid">${winCard("5 小时窗口",s.primary)}${winCard("7 天窗口",s.secondary)}</div>
+    <div class="chips">${chips.join("")}</div>
+    ${models?`<div class="chips">${models}</div>`:""}
+    ${prof}
+    <details class="kv raw"${open?" open":""}><summary>原始上游数据</summary><pre>${esc(JSON.stringify(data,null,2))}</pre></details>
+    <p class="kv">探测于 ${fmtTime(q.checked_at)}${viaHeaders?" · 另有响应头限额":""}</p></div>`;
 }
 function render(d){
   DATA=d;const codex=d.accounts.filter(a=>a.type==="codex").length;
@@ -1325,6 +1360,8 @@ function tick(){
     if(cls==="ok")ready++;
     const status=card.querySelector("[data-health]");status.className="badge "+cls;status.textContent=label;
     card.querySelector("[data-exp]").textContent=ttl>0?fmtDur(ttl):"已过期";
+    card.querySelectorAll("[data-reset]").forEach(el=>{const r=+el.dataset.reset;
+      el.textContent=r?(r>t?"重置倒计时 "+fmtDur(r-t):"窗口已滚动"):"";});
   });
   $("ready-count").textContent=`${ready} / ${DATA.accounts.length}`;
 }
