@@ -56,7 +56,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter, OrderedDict, defaultdict, deque
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -378,9 +378,17 @@ def quota_until(a, model=None):
     return until
 
 
+def effective_cooldown(a, model=None):
+    """One deadline and its controlling reason for routing and both status APIs."""
+    hard = a.get("cooldown_until", 0)
+    quota = max((a.get("quota_hold") or {}).get("until", 0), quota_until(a, model))
+    if quota > hard:
+        return quota, "quota"
+    return hard, a.get("cooldown_reason", "unknown")
+
+
 def available(a, stamp, model=None):
-    return (a.get("status") not in ("disabled", "relogin") and a.get("cooldown_until", 0) <= stamp
-            and quota_until(a, model) <= stamp)
+    return a.get("status") not in ("disabled", "relogin") and effective_cooldown(a, model)[0] <= stamp
 
 
 def quota_pressure(a, stamp):
@@ -451,8 +459,26 @@ def usage_counts(usage):
     return counts
 
 
+def usage_periods(stamp):
+    """Half-open calendar windows in Beijing time, independent of the host's timezone."""
+    day = datetime.fromtimestamp(int(stamp), timezone(timedelta(hours=8))).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    week = day - timedelta(days=day.weekday())
+    month = day.replace(day=1)
+    previous = (month - timedelta(days=1)).replace(day=1)
+    following = (month + timedelta(days=31)).replace(day=1)
+    return {
+        "usage_today": (day.timestamp(), (day + timedelta(days=1)).timestamp()),
+        "usage_yesterday": ((day - timedelta(days=1)).timestamp(), day.timestamp()),
+        "usage_this_week": (week.timestamp(), (week + timedelta(weeks=1)).timestamp()),
+        "usage_last_week": ((week - timedelta(weeks=1)).timestamp(), week.timestamp()),
+        "usage_this_month": (month.timestamp(), following.timestamp()),
+        "usage_last_month": (previous.timestamp(), month.timestamp()),
+    }
+
+
 class UsageWindow:
-    """300 recent minute buckets + durable aggregates, updated under LOCK."""
+    """300 recent minute buckets + durable calendar and lifetime totals, updated under LOCK."""
 
     GROUPS = ("overall", "accounts", "providers", "models", "cache", "channels", "tiers")
 
@@ -461,8 +487,21 @@ class UsageWindow:
         self.previous = OrderedDict()
         self.minutes = deque()
         self.totals = defaultdict(Counter)
-        self.since = self.path = None
+        self.periods = {}  # (start, end) -> counters; only the current and previous day/week/month
+        self.since = self.calendar_since = self.path = None
         self.storage_error = False
+
+    @classmethod
+    def _read_rows(cls, rows):
+        bucket = defaultdict(Counter)
+        for kind, key, counts in rows:
+            if (kind not in cls.GROUPS or not isinstance(key, str) or not isinstance(counts, dict)
+                    or not counts.get("responses") or any(type(n) is not int or n < 0 for n in counts.values())):
+                raise ValueError
+            bucket[kind, key] = Counter(counts)
+        if ("overall", "total") not in bucket:
+            raise ValueError
+        return bucket
 
     def load_totals(self, path):
         """Attach the aggregate store at startup, never during import or CLI commands."""
@@ -472,15 +511,31 @@ class UsageWindow:
             since = data["since"]
             if type(since) not in (float, int) or not 0 <= since < 10**12:
                 raise ValueError
-            totals = defaultdict(Counter)
-            for kind, key, counts in data["rows"]:
-                if (kind not in self.GROUPS or not isinstance(key, str) or not isinstance(counts, dict)
-                        or not counts.get("responses") or any(type(n) is not int or n < 0 for n in counts.values())):
+            totals = self._read_rows(data["rows"])
+            stamp = now()
+            spans = usage_periods(stamp).values()
+            periods = {}
+            if "calendar" in data:
+                calendar = data["calendar"]
+                calendar_since = calendar["since"]
+                if (type(calendar_since) not in (float, int) or not 0 <= calendar_since < 10**12
+                        or not isinstance(calendar["periods"], list)):
                     raise ValueError
-                totals[kind, key] = Counter(counts)
-            if ("overall", "total") not in totals:
-                raise ValueError
+                for start, end, rows in calendar["periods"]:
+                    if (type(start) not in (int, float) or type(end) not in (int, float)
+                            or not start < end or (start, end) in periods):
+                        raise ValueError
+                    if (start, end) in spans:
+                        periods[start, end] = self._read_rows(rows)
+            else:
+                # Legacy totals have no breakdown. Seed only windows that provably
+                # contain the entire history; never assign several days to today.
+                calendar_since = stamp
+                for start, end in spans:
+                    if start <= since <= stamp < end:
+                        periods[start, end] = self._read_rows(data["rows"])
             self.totals, self.since = totals, since
+            self.periods, self.calendar_since = periods, calendar_since
         except FileNotFoundError:
             pass
         except (OSError, ValueError, TypeError, KeyError, RecursionError):
@@ -493,10 +548,15 @@ class UsageWindow:
     def save_totals(self):
         if self.path is None:
             return
-        try:
+
+        def rows(bucket):
             # Only bounded group labels and counters, never a session key or response.
-            rows = [(kind, key, counts) for (kind, key), counts in self.totals.items()]
-            write_json(self.path, {"since": self.since, "rows": rows})
+            return [(kind, key, counts) for (kind, key), counts in bucket.items()]
+
+        try:
+            periods = [(start, end, rows(bucket)) for (start, end), bucket in self.periods.items()]
+            write_json(self.path, {"since": self.since, "rows": rows(self.totals),
+                                   "calendar": {"since": self.calendar_since, "periods": periods}})
             self.storage_error = False
         except OSError:
             if not self.storage_error:
@@ -548,16 +608,25 @@ class UsageWindow:
             known = ("default", "priority", "fast", "ultrafast", "standard", "auto", "scale", "flex")
             return value if value in known else "other"
 
+        stamp = now()
         if self.since is None:
-            self.since = now()
+            self.since = self.calendar_since = stamp
+        spans = usage_periods(stamp).values()
+        for expired in self.periods.keys() - spans:
+            del self.periods[expired]
+        targets = [bucket, self.totals]
+        for start, end in spans:
+            if start <= stamp < end:
+                targets.append(self.periods.setdefault((start, end), defaultdict(Counter)))
+
         provider = account["type"]
         attribution = ("overall", "removed") if removed else ("accounts", account["id"])
         tiers = ":".join((provider, tier(requested_tier), tier(response.get("service_tier"))))
         for dimension in (("overall", "total"), ("overall", group), ("tiers", tiers),
                           ("channels", provider + ":" + path), attribution,
                           ("providers", provider), ("models", model), ("cache", cache)):
-            bucket[dimension].update(counts)
-            self.totals[dimension].update(counts)
+            for target in targets:
+                target[dimension].update(counts)
         self.save_totals()
 
     def forget_account(self, acct_id):
@@ -570,6 +639,8 @@ class UsageWindow:
 
         for _, bucket in self.minutes:
             detach(bucket)
+        for bucket in self.periods.values():
+            detach(bucket)
         if detach(self.totals):
             self.save_totals()
         for key in [k for k, (_, account) in self.previous.items() if account == acct_id]:
@@ -577,8 +648,28 @@ class UsageWindow:
 
     def snapshot(self, *, cumulative=False):
         self.prune()
+        if cumulative:
+            return self._aggregate([self.totals], since=self.since, storage_error=self.storage_error)
+        return self._aggregate(bucket for _, bucket in self.minutes)
+
+    def calendar_snapshots(self, stamp):
+        result = {}
+        for name, (start, end) in usage_periods(stamp).items():
+            since = self.calendar_since
+            if since is not None:
+                if since >= end:
+                    since = None  # The period ended before calendar tracking began.
+                elif start <= self.since:
+                    since = self.since  # Includes the entire legacy history.
+                else:
+                    since = max(start, since)
+            bucket = self.periods.get((start, end), {})
+            result[name] = self._aggregate([bucket], start=start, end=end, since=since,
+                                           storage_error=self.storage_error)
+        return result
+
+    def _aggregate(self, buckets, **metadata):
         out = {k: defaultdict(Counter) for k in self.GROUPS}
-        buckets = (self.totals,) if cumulative else (bucket for _, bucket in self.minutes)
         for bucket in buckets:
             for (kind, key), counts in bucket.items():
                 out[kind][key].update(counts)
@@ -592,8 +683,7 @@ class UsageWindow:
                     counts["uncached_tokens"] = measured - counts["cached_tokens"]
                 if measured:
                     counts["cache_hit_percent"] = round(100 * counts["cached_tokens"] / measured, 2)
-        if cumulative:
-            out.update(since=self.since, storage_error=self.storage_error)
+        out.update(metadata)
         return out
 
 
@@ -725,6 +815,7 @@ def acct_summary(a, loads=None):
     with LOCK:
         load = (ROUTES.loads() if loads is None else loads)[a["id"]]
         models, source = account_catalog(a, STATE["accounts"])
+        until, reason = effective_cooldown(a)
         return {
             "id": a["id"],
             "type": a["type"],
@@ -732,7 +823,8 @@ def acct_summary(a, loads=None):
             "plan": a.get("plan"),
             "account_id": a.get("account_id"),
             "status": a.get("status", "ok"),
-            "cooldown_until": max(a.get("cooldown_until", 0), quota_until(a)),
+            "cooldown_until": until,
+            "cooldown_reason": reason if until > now() else None,
             "expires_at": a.get("expires_at", 0),
             "expires_in_sec": int(a.get("expires_at", 0) - now()),
             "last_refresh": a.get("last_refresh"),
@@ -750,13 +842,21 @@ def acct_summary(a, loads=None):
         }
 
 
-def set_cooldown(a, secs, err):
-    with LOCK:
-        a["cooldown_until"] = max(a.get("cooldown_until", 0), now() + secs)
-        a["last_error"] = err[:500]
-        a["failures"] = a.get("failures", 0) + 1
-        save_state()
-    log.warning("account %s cooldown %ss: %s", a["id"], secs, err[:200])
+def clear_cooldown(a):
+    """Explicit re-enable/relogin only. A quota probe must never clear a hard limit."""
+    a["cooldown_until"] = 0
+    a.pop("cooldown_reason", None)
+    a.pop("quota_hold", None)
+
+
+def hold_quota(a, stamp, until, source):
+    # Caller holds LOCK. Even a shorter new rejection invalidates probes already in flight.
+    previous = a.get("quota_hold") or {}
+    a["quota_hold"] = {"at": stamp, "until": max(until, previous.get("until", 0)), "source": source}
+
+
+def set_cooldown(a, secs, err, *, reason="unknown"):
+    note_failure(a, secs, err, move_route=False, reason=reason)
 
 
 def record_event(kind, acct=None, email=None, msg=""):
@@ -793,27 +893,35 @@ def note_success(a, session, model, path, response, requested_tier=None):
         save_state()
 
 
-def note_failure(a, cooldown_secs=0, err="", session=None):
+def note_failure(a, cooldown_secs=0, err="", session=None, *, move_route=True, reason="unknown",
+                 quota_secs=0, quota_source=None):
     """Late failures affect the next request, never replay a partially sent response."""
     with LOCK:
         a["failures"] = a.get("failures", 0) + 1
-        if cooldown_secs:
-            a["cooldown_until"] = max(a.get("cooldown_until", 0), now() + cooldown_secs)
+        delay = max(cooldown_secs, quota_secs)
+        if delay:
+            stamp = now()
+            if quota_secs:
+                hold_quota(a, stamp, stamp + quota_secs, quota_source)
+            if cooldown_secs and stamp + cooldown_secs > a.get("cooldown_until", 0):
+                a["cooldown_until"] = stamp + cooldown_secs
+                a["cooldown_reason"] = reason
             a["last_error"] = err[:500]
         accts = STATE["accounts"]
-        if session is not None:
+        if move_route and session is not None:
             # A malformed request, context limit or interrupted stream doesn't
             # implicate the account. Keep its warm prefix for the next turn.
-            if cooldown_secs and ROUTES.owns(session) and session.account_id == a["id"]:
+            if delay and ROUTES.owns(session) and session.account_id == a["id"]:
                 ROUTES.order(session, [x for x in accts if x is not a])
-        elif accts:
+        elif move_route and accts:
             i = STATE.get("rr_index", 0) % len(accts)
             # A late failure must not undo another request's failover.
             if accts[i] is a:
                 STATE["rr_index"] = (i + 1) % len(accts)
         save_state()
-    if cooldown_secs:
-        log.warning("account %s cooldown %ss: %s", a["id"], cooldown_secs, err[:200])
+    if delay:
+        log.warning("account %s cooldown %ss: %s (hard=%s, quota=%s, source=%s)",
+                    a["id"], delay, err[:200], cooldown_secs, quota_secs, quota_source or reason)
 
 
 def quota_cooldown(message):
@@ -824,29 +932,64 @@ def quota_cooldown(message):
                             r"exceeded (?:your |the )?(?:current )?quota|out of credits)\b", text) else 0
 
 
-def limit_delay(retry_after=None, error=None):
-    """Shared HTTP/WS cooldown. Keep only the delay, never the upstream error or headers."""
-    error = error if isinstance(error, dict) else {}
-    stamp = now()
-    delay = reset_time(error.get("resets_at") or error.get("reset_at")) - stamp
-    seconds = error.get("resets_in_seconds")
-    if type(seconds) in (int, float) and 0 < seconds < 10**9:
-        delay = max(delay, seconds)
+USAGE_LIMITS = ("usage_limit_reached", "usage_limit_exceeded", "usage_limit")
+
+
+def event_retry_after(event):
+    headers = event.get("headers")
+    if isinstance(headers, dict):
+        return next((v for k, v in headers.items() if k.lower() == "retry-after"), None)
+
+
+def retry_after_delay(retry_after, stamp):
+    if type(retry_after) is int and 0 < retry_after < 10**9:
+        return retry_after
     if isinstance(retry_after, str):
         value = retry_after.strip()
         if re.fullmatch(r"[0-9]{1,9}", value):
-            delay = max(delay, int(value))
-        else:
-            try:
-                date = parsedate_to_datetime(value)
-                if date.tzinfo:
-                    delay = max(delay, date.timestamp() - stamp)
-            except (TypeError, ValueError, OverflowError, OSError):
-                pass
-    if delay > 0:
-        return delay
-    kind = f"{error.get('type', '')} {error.get('code', '')}"
-    return quota_cooldown(kind) or (600 if error.get("type") == "usage_limit" else 60)
+            return int(value)
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo:
+                return max(0, date.timestamp() - stamp)
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+    return 0
+
+
+def is_usage_limit(error):
+    return isinstance(error, dict) and (error.get("type") in USAGE_LIMITS or error.get("code") in USAGE_LIMITS)
+
+
+def limit_delays(retry_after, error):
+    """Parse Retry-After separately from any reset estimate. Never retain headers."""
+    error = error if isinstance(error, dict) else {}
+    stamp = now()
+    retry = retry_after_delay(retry_after, stamp)
+    reset = reset_time(error.get("resets_at") or error.get("reset_at")) - stamp
+    seconds = error.get("resets_in_seconds")
+    if type(seconds) in (int, float) and 0 < seconds < 10**9:
+        reset = max(reset, seconds)
+    if reset <= 0:
+        kind = f"{error.get('type', '')} {error.get('code', '')}"
+        reset = retry or quota_cooldown(kind) or (600 if is_usage_limit(error) else 60)
+    return retry, reset
+
+
+def limit_delay(retry_after=None, error=None):
+    return max(limit_delays(retry_after, error))
+
+
+def note_limit(a, error, msg, source, retry_after=None, *, limit_id=None, session=None, move_route=False):
+    """Only explicit, account-wide Codex usage errors can be superseded by /wham/usage."""
+    error = error if isinstance(error, dict) else {}
+    usage = (a.get("type") == "codex" and limit_id in (None, "codex")
+             and error.get("limit_id") in (None, "codex") and is_usage_limit(error))
+    retry, reset = limit_delays(retry_after, error)
+    # A Retry-After is an independent lower bound, even on a quota rejection.
+    hard = retry if usage else max(retry, reset)
+    note_failure(a, hard, msg, session, move_route=move_route, reason="rate_limit",
+                 quota_secs=reset if usage else 0, quota_source=source)
 
 
 def note_stream_failure(a, session, event):
@@ -855,12 +998,13 @@ def note_stream_failure(a, session, event):
     event = event or {}
     error = event.get("error") or (event.get("response") or {}).get("error") or event
     error = error if isinstance(error, dict) else {}
-    limits = ("rate_limit_exceeded", "rate_limit_error", "usage_limit_reached", "usage_limit_exceeded", "usage_limit")
+    limits = ("rate_limit_exceeded", "rate_limit_error", *USAGE_LIMITS)
     if event.get("status_code") == 429 or error.get("code") in limits or error.get("type") in limits:
-        cooldown = limit_delay(error=error)
+        note_limit(a, error, msg, "sse", event_retry_after(event), limit_id=event.get("limit_id"),
+                   session=session, move_route=True)
     else:
         cooldown = quota_cooldown(str(error.get("code") or "")) or quota_cooldown(msg)
-    note_failure(a, cooldown, msg, session)
+        note_failure(a, cooldown, msg, session)
     return msg
 
 
@@ -1103,20 +1247,40 @@ def probe_quota(a):
         # A successful /me alone is profile data, not quota evidence.
         out["available"] = out["summary"] is not None
     with LOCK:
+        # Manual and scheduled probes can finish in reverse order.
+        if not any(account is a for account in STATE["accounts"]):
+            return out
+        current = a.get("quota")
+        if isinstance(current, dict) and out["checked_at"] < reset_time(current.get("checked_at")):
+            return current
         a["quota"] = out
-        save_state()
-    log.info("quota probe %s: available=%s", a["id"], out["available"])
+        hold = a.get("quota_hold")
+        summary = out.get("summary") or {}
+        recovered = (codex and hold and out["checked_at"] > hold["at"]
+                     and summary.get("allowed") is True and summary.get("limit_reached") is False
+                     and not summary.get("spend_reached"))
+        stamp = now()
+        if hold and (recovered or hold["until"] <= stamp):
+            del a["quota_hold"]
+        if recovered and hold["until"] > stamp:
+            deadline = datetime.fromtimestamp(hold["until"], timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            # record_event persists the snapshot and removal together under the same lock.
+            record_event("quota_recovered", a["id"], msg=f"额度已恢复，解除额度冷却（原截止 {deadline}）")
+        else:
+            save_state()
+    log.info("quota probe %s: available=%s allowed=%s limit_reached=%s", a["id"], out["available"],
+             summary.get("allowed"), summary.get("limit_reached"))
     return out
 
 
 def codex_quota_summary(sources):
     """Compact display fields from wham/usage (rate limits, credits, models) + /me."""
     rl = full = prof = None
-    for s in sources.values():
+    for url, s in sources.items():
         d = s.get("data")
         if s.get("status") != 200 or not isinstance(d, dict):
             continue
-        if isinstance(d.get("rate_limit"), dict):
+        if url == CHATGPT_API + "/wham/usage" and isinstance(d.get("rate_limit"), dict):
             full, rl = d, d["rate_limit"]
         elif d.get("object") == "user":
             prof = d
@@ -1308,7 +1472,7 @@ def replace_account_tokens(acct_id, t, client_id, device, account_type):
             a["device"] = device or a.get("device") or str(uuid.uuid4())
         a["expires_at"] = token_expiry(t)
         a["status"] = "ok"
-        a["cooldown_until"] = 0
+        clear_cooldown(a)
         a["last_error"] = ""
         a["last_refresh"] = now()
         a.pop("relogin_next_at", None)
@@ -1478,19 +1642,21 @@ def open_upstream(payload, session=None, *, compact=False):
                         continue
                     last_err = f"{a['id']}: 401, refresh failed"
                     break
-                if code == 429:
+                if code == 429 or (code == 400 and quota_cooldown(body)):
                     try:
                         info = json.loads(body)
                     except (ValueError, RecursionError):
                         info = {}
-                    secs = limit_delay(e.headers.get("Retry-After"), info.get("error") if isinstance(info, dict) else None)
-                    set_cooldown(a, secs, f"429: {msg}")
-                elif code == 403:
-                    set_cooldown(a, 120, f"403: {msg}")
-                elif code == 400 and (secs := quota_cooldown(body)):
-                    set_cooldown(a, secs, f"400 quota: {msg}")
-                elif code == 401:
-                    set_cooldown(a, 60, f"401: {msg}")
+                    info = info if isinstance(info, dict) else {}
+                    error = info.get("error", info)
+                    retry = (e.headers or {}).get("Retry-After")
+                    if code == 429 or is_usage_limit(error):
+                        note_limit(a, error, f"{code}: {msg}", "http", retry, limit_id=info.get("limit_id"))
+                    else:
+                        set_cooldown(a, max(600, retry_after_delay(retry, now())), f"400 quota: {msg}")
+                elif code in (401, 403):
+                    retry = retry_after_delay((e.headers or {}).get("Retry-After"), now())
+                    set_cooldown(a, max(120 if code == 403 else 60, retry), f"{code}: {msg}", reason="auth")
                 else:
                     # Other 4xx are not evidence that switching identities helps.
                     # A 5xx may arrive after the provider started an expensive POST.
@@ -1938,6 +2104,9 @@ code{background:#0b1424;padding:2px 5px;border-radius:4px;font-size:12px}
     <div class="row"><span class="kv" id="usage-since"></span>
       <label class="kv">统计范围 <select id="usage-window">
         <option value="usage_total">累计</option><option value="usage_5h">近 5 小时</option>
+        <option value="usage_today">今天</option><option value="usage_yesterday">昨天</option>
+        <option value="usage_this_week">本周</option><option value="usage_last_week">上周</option>
+        <option value="usage_this_month">本月</option><option value="usage_last_month">上月</option>
       </select></label>
     </div>
   </div>
@@ -2065,8 +2234,16 @@ function renderUsage(){
   const group=$("usage-group").value,sort=$("usage-sort").value;
   const since=$("usage-since");
   since.className=usage.storage_error?"err":"kv";
-  since.textContent=windowKey==="usage_5h"?"仅当前进程":usage.storage_error?"统计文件读写失败，累计可能不完整":
-    usage.since?"自 "+fmtTime(usage.since)+" 起":"等待首个响应";
+  if(usage.start!=null){
+    const date=(t,clock=false)=>new Date(t*1000).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai",
+      dateStyle:"medium",timeStyle:clock?"medium":undefined});
+    const first=date(usage.start),last=date(Math.min(DATA.time,usage.end-1));
+    since.textContent="北京时间 · "+first+(first===last?"":" 至 "+last)+
+      (usage.since==null?" · 该时段尚未统计":usage.since>usage.start?" · 仅自 "+date(usage.since,true)+" 起":"");
+  }else{
+    since.textContent=windowKey==="usage_5h"?"仅当前进程":usage.since?"自 "+fmtTime(usage.since)+" 起":"等待首个响应";
+  }
+  if(usage.storage_error)since.textContent+=" · 统计文件读写失败，数据可能不完整";
   function tile(label,value,detail){
     return `<div class="card tile"><span class="kv">${label}</span><b>${value}</b><span class="kv">${detail}</span></div>`;
   }
@@ -2239,10 +2416,11 @@ function tick(){
   const statuses=[];
   $("accounts").querySelectorAll(".account").forEach((card,i)=>{
     const a=DATA.accounts[i],ttl=a.expires_at-t,cool=a.cooldown_until-t;
-    const [cls,label]=a.status==="disabled"?["","已停用"]:a.status==="relogin"?["relogin","待重登"]:cool>0?["cool","冷却 "+fmtDur(cool)]:ttl<=0?["expired","Token 已过期"]:["ok","健康"];
+    const reason=({quota:"额度冷却",rate_limit:"请求限流",auth:"鉴权冷却"})[a.cooldown_reason]||"冷却";
+    const [cls,label]=a.status==="disabled"?["","已停用"]:a.status==="relogin"?["relogin","待重登"]:cool>0?["cool",reason+" "+fmtDur(cool)]:ttl<=0?["expired","Token 已过期"]:["ok","健康"];
     if(cls==="ok")ready++;
     const status=card.querySelector("[data-health]");status.className="badge "+cls;status.textContent=label;
-    statuses.push([cls,cls==="cool"?"冷却中":label]);
+    statuses.push([cls,cls==="cool"?reason:label]);
     card.querySelector("[data-exp]").textContent=ttl>0?fmtDur(ttl):"已过期";
   });
   $("pool-rows").querySelectorAll("[data-status]").forEach(el=>{
@@ -2446,7 +2624,7 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK:
                     a["status"] = "ok" if enabled else "disabled"
                     if enabled:
-                        a["cooldown_until"] = 0
+                        clear_cooldown(a)
                     save_state()
                 log.info("account %s %s via API", a["id"],
                          "enabled" if enabled else "disabled")
@@ -2558,9 +2736,12 @@ class Handler(BaseHTTPRequestHandler):
                 or not any(item["type"] == "compaction" and isinstance(item.get("encrypted_content"), str)
                            and item["encrypted_content"] for item in result["output"])):
             error = result.get("error") if isinstance(result, dict) else None
-            cooldown = quota_cooldown(str(error)) if error else 0
             msg = "upstream compaction failed or returned invalid JSON"
-            note_failure(a, cooldown, msg, session)
+            if is_usage_limit(error):
+                note_limit(a, error, msg, "compact", event_retry_after(result), limit_id=result.get("limit_id"),
+                           session=session, move_route=True)
+            else:
+                note_failure(a, quota_cooldown(str(error)) if error else 0, msg, session)
             raise ApiError(502, msg, "upstream_error")
         # The output may contain opaque encrypted items needed verbatim on the next turn.
         note_success(a, session, body["model"], "compact", result, body.get("service_tier"))
@@ -2669,7 +2850,8 @@ def capabilities(model):
     return {"object": "siwc.capabilities", "version": 1, "model": model, "routes": routes,
             "features": {"route_selection": True, "compact": True, "single_attempt": True,
                          "websocket_delta": WS is not None,
-                         "websocket_resume": hasattr(WS, "Recovery")}}
+                         "websocket_resume": hasattr(WS, "Recovery"),
+                         "websocket_upstream_interrupt": hasattr(WS, "UPSTREAM_INTERRUPTED")}}
 
 
 def aggregate_catalog(accts):
@@ -2695,15 +2877,17 @@ def aggregate_catalog(accts):
 
 def admin_status():
     with LOCK:
+        stamp = now()
         loads = ROUTES.loads()
         accts = list(STATE["accounts"])
         return {
             "service": "siwc-gateway", "bind": f"{BIND_HOST}:{PORT}",
-            "proxy": f"{PROXY_HOST}:{PROXY_PORT}", "time": now(),
+            "proxy": f"{PROXY_HOST}:{PROXY_PORT}", "time": stamp,
             "pending_logins": len(STATE.get("pending_logins", {})),
             "quota_interval": QUOTA_EVERY,
             "usage_5h": ROUTES.usage.snapshot(),
             "usage_total": ROUTES.usage.snapshot(cumulative=True),
+            **ROUTES.usage.calendar_snapshots(stamp),
             "accounts": [dict(acct_summary(a, loads),
                               client_id=a.get("client_id"),
                               models_fetched_at=a.get("models_fetched_at", 0),

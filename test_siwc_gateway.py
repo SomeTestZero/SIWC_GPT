@@ -9,6 +9,7 @@ import threading
 import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from http.client import HTTPMessage, IncompleteRead
 from pathlib import Path
 from unittest.mock import patch
@@ -349,6 +350,117 @@ class GatewayTests(unittest.TestCase):
         self.assertFalse(gw.available(first, stamp + 1, 'other'))
         self.assertTrue(gw.available(first, stamp + gw.QUOTA_EVERY, 'other'))
 
+    def quota_probe(self, account, limits, **extra):
+        wham = json.dumps({'rate_limit': limits, **extra}).encode()
+        with patch.object(gw, 'http_req', side_effect=[(200, {}, wham), (200, {}, b'{"object":"user"}')]):
+            return gw.probe_quota(account)
+
+    def test_long_quota_hold_survives_reload_until_explicit_wham_recovery(self):
+        account = self.add_codex('test')
+        stamp = gw.now()
+        event = {'type': 'error', 'error': {'code': 'usage_limit_reached', 'resets_in_seconds': 262498}}
+        healthy = {'allowed': True, 'limit_reached': False}
+        with patch.object(gw, 'now', return_value=stamp) as clock:
+            gw.note_stream_failure(account, None, event)
+            gw.STATE = gw.load_state()
+            account = gw.STATE['accounts'][0]
+            self.assertEqual(account['quota_hold'], {'at': stamp, 'until': stamp + 262498, 'source': 'sse'})
+            self.assertFalse(gw.available(account, stamp + 240000))
+            self.assertTrue(gw.available(account, stamp + 262498))
+            self.assertEqual(gw.status_obj()['accounts'][0]['cooldown_reason'], 'quota')
+            self.quota_probe(account, healthy)  # Same timestamp is not newer evidence.
+            clock.return_value += 1
+            misleading = json.dumps({'object': 'user', 'rate_limit': healthy}).encode()
+            with patch.object(gw, 'http_req', side_effect=[(503, {}, b''), (200, {}, misleading)]):
+                self.assertFalse(gw.probe_quota(account)['available'])
+            self.assertIn('quota_hold', account)
+            for limits in ({'allowed': False, 'limit_reached': True}, {'allowed': True},
+                           {'allowed': True, 'limit_reached': True}, {'limit_reached': False}):
+                clock.return_value += 1
+                self.assertTrue(self.quota_probe(account, limits)['available'])
+                self.assertIn('quota_hold', account)
+            clock.return_value += 1
+            self.quota_probe(account, healthy, spend_control={'reached': True})
+            self.assertIn('quota_hold', account)
+            clock.return_value += 1
+            self.quota_probe(account, healthy, model_usage={'busy': {'available': False}})
+            self.assertTrue(gw.available(account, gw.now(), 'other'))
+            self.assertFalse(gw.available(account, gw.now(), 'busy'))
+            self.assertIsNone(gw.admin_status()['accounts'][0]['cooldown_reason'])
+            clock.return_value += 1
+            self.quota_probe(account, healthy)
+            saved = gw.load_state()
+            self.assertNotIn('quota_hold', saved['accounts'][0])
+            self.assertEqual([e['kind'] for e in saved['events']], ['quota_recovered'])
+            self.assertEqual(account['failures'], 1)
+
+    def test_probe_cannot_clear_a_newer_rejection_or_overwrite_a_newer_probe(self):
+        account = self.add_codex('test')
+        stamp = gw.now()
+        usage = {'type': 'usage_limit_exceeded', 'resets_in_seconds': 7200}
+        healthy = {'allowed': True, 'limit_reached': False}
+        with patch.object(gw, 'now', return_value=stamp) as clock:
+            gw.note_limit(account, usage, 'limited', 'http')
+
+            def slow_read(method, url, **kwargs):
+                if url.endswith('/me'):
+                    clock.return_value += 1
+                    gw.note_limit(account, dict(usage, resets_in_seconds=30), 'again', 'http')
+                    return 200, {}, b'{}'
+                return 200, {}, json.dumps({'rate_limit': healthy}).encode()
+
+            clock.return_value += 1
+            with patch.object(gw, 'http_req', side_effect=slow_read):
+                gw.probe_quota(account)
+            self.assertEqual(account['quota_hold']['at'], stamp + 2)
+            self.assertEqual(gw.effective_cooldown(account)[0], stamp + 7200)
+            clock.return_value = stamp + 4
+            newer = self.quota_probe(account, {'allowed': False, 'limit_reached': True})
+            clock.return_value = stamp + 3  # Earlier-started manual probe returns last.
+            self.quota_probe(account, healthy)
+            self.assertIs(account['quota'], newer)
+            self.assertIn('quota_hold', account)
+
+    def test_sse_longer_retry_after_remains_independent_of_quota_reset(self):
+        account = self.add_codex('test')
+        stamp = gw.now()
+        event = {'type': 'error', 'headers': {'retry-after': '300'},
+                 'error': {'type': 'usage_limit_reached', 'resets_in_seconds': 120}}
+        with patch.object(gw, 'now', return_value=stamp) as clock:
+            gw.note_stream_failure(account, None, event)
+            self.assertEqual(account['quota_hold']['until'], stamp + 120)
+            self.assertEqual(account['cooldown_until'], stamp + 300)
+            clock.return_value += 5
+            self.quota_probe(account, {'allowed': True, 'limit_reached': False})
+            self.assertNotIn('quota_hold', account)
+            self.assertEqual(gw.effective_cooldown(account), (stamp + 300, 'rate_limit'))
+            self.assertFalse(gw.available(account, stamp + 299))
+            self.assertTrue(gw.available(account, stamp + 300))
+
+    def test_healthy_quota_cannot_cancel_hard_limits_or_legacy_state(self):
+        account = self.add_codex('test')
+        stamp = gw.now()
+        healthy = {'allowed': True, 'limit_reached': False}
+        with patch.object(gw, 'now', return_value=stamp) as clock:
+            account['cooldown_until'] = stamp + 60  # Old versions did not store a reason.
+            self.quota_probe(account, healthy)
+            self.assertEqual(gw.effective_cooldown(account), (stamp + 60, 'unknown'))
+            gw.set_cooldown(account, 120, 'auth', reason='auth')
+            gw.note_limit(account, {'type': 'usage_limit_reached'}, 'quota', 'http')
+            clock.return_value += 1
+            self.quota_probe(account, healthy)
+            self.assertEqual(gw.effective_cooldown(account), (stamp + 120, 'auth'))
+            gw.note_limit(account, {'code': 'rate_limit_exceeded'}, 'rate', 'sse', '300')
+            clock.return_value += 1
+            self.quota_probe(account, healthy)
+            self.assertEqual(gw.effective_cooldown(account), (stamp + 301, 'rate_limit'))
+            gw.note_limit(account, {'type': 'usage_limit'}, 'feature', 'ws', limit_id='other')
+            self.assertNotIn('quota_hold', account)
+            siwc = gw.new_account(tokens(), 'oaiapp_test')
+            gw.note_limit(siwc, {'type': 'usage_limit_reached'}, 'limited', 'sse')
+            self.assertNotIn('quota_hold', siwc)
+            self.assertFalse(gw.available(siwc, gw.now()))
+
     def test_http_limit_honors_reset_and_never_shortens_existing_cooldown(self):
         first, second = self.add_codex('first'), self.add_codex('second')
         stamp = gw.now()
@@ -357,8 +469,11 @@ class GatewayTests(unittest.TestCase):
         with patch.object(gw, 'upstream_open', side_effect=[failure, sse_response()]), \
              patch.object(gw, 'now', return_value=stamp):
             self.assertIs(self.routed_account('abc'), second)
+            self.assertEqual(first['cooldown_until'], stamp + 10)
+            self.assertEqual(first['quota_hold']['source'], 'http')
             gw.set_cooldown(first, 30, 'later failure')
-            self.assertEqual(first['cooldown_until'], stamp + 3000)
+            self.assertEqual(first['cooldown_until'], stamp + 30)
+            self.assertEqual(gw.acct_summary(first)['cooldown_until'], stamp + 3000)
             self.assertEqual(gw.limit_delay('bad date'), 60)
             self.assertEqual(gw.limit_delay('15'), 15)
             self.assertEqual(gw.limit_delay(error={'type': 'usage_limit_reached'}), 600)
@@ -577,7 +692,8 @@ class GatewayTests(unittest.TestCase):
                 gw.Handler.handle_responses(CaptureHandler(), body)
                 send.assert_called_once()
                 self.assertIs(gw.account_order(gw.session_route(body))[0], expected)
-        self.assertEqual(first['cooldown_until'], stamp + 3600)
+        self.assertEqual(gw.effective_cooldown(first), (stamp + 3600, 'quota'))
+        self.assertEqual(first['cooldown_until'], 0)
         self.assertFalse(gw.admin_status()['usage_5h']['overall'])
         self.assertFalse(gw.admin_status()['usage_total']['overall'])
 
@@ -708,6 +824,107 @@ class GatewayTests(unittest.TestCase):
         gw.remove_account(first['id'])
         self.assertNotIn(first['id'], gw.admin_status()['usage_5h']['accounts'])
 
+    def test_usage_calendar_boundaries_and_retention(self):
+        account = self.add_codex('first')
+        meter = gw.ROUTES.usage
+        path = self.store.with_name('token_usage.json')
+        meter.load_totals(str(path))
+        day = 86400
+        # Midnight on Friday March 1 in Beijing. February has 29 days this year.
+        march = datetime.fromisoformat('2024-02-29T16:00:00+00:00').timestamp()
+        with patch.object(gw, 'now') as clock:
+            def record(stamp, n, cached):
+                clock.return_value = stamp
+                meter.record(account, None, 'gpt-6', 'chat', {'usage': {
+                    'input_tokens': n, 'output_tokens': 0, 'input_tokens_details': {'cached_tokens': cached}}})
+
+            record(march - 7 * day, 10, 0)
+            record(march - 0.5, 20, 15)
+            record(march, 30, 5)
+            status = gw.admin_status()
+            for name, n in [('today', 30), ('yesterday', 20), ('this_week', 50), ('last_week', 10),
+                            ('this_month', 30), ('last_month', 30), ('total', 60)]:
+                usage = status['usage_' + name]
+                self.assertEqual(usage['overall']['total']['total_tokens'], n, name)
+                self.assertEqual(usage['accounts']['first'], usage['models']['gpt-6'])
+                self.assertEqual(usage['channels']['codex:chat'], usage['overall']['total'])
+                self.assertNotIn('usage_' + name, gw.status_obj())
+            self.assertEqual(status['usage_this_week']['overall']['total']['cache_hit_percent'], 40)
+            self.assertEqual(status['usage_yesterday']['end'], march)
+            self.assertEqual(status['usage_last_month']['start'], march - 29 * day)
+            self.assertEqual(status['usage_this_month']['end'], march + 31 * day)
+
+            # The dashboard must roll over on an idle Monday, before any new response.
+            clock.return_value = march + 3 * day
+            status = gw.admin_status()
+            for name in ('usage_today', 'usage_yesterday', 'usage_this_week'):
+                self.assertFalse(status[name]['overall'])
+                self.assertEqual(status[name]['since'], status[name]['start'])
+            self.assertEqual(status['usage_last_week']['overall']['total']['total_tokens'], 50)
+            self.assertEqual(status['usage_this_month']['overall']['total']['total_tokens'], 30)
+
+            # Even after a long idle gap, no old counters can leak into fresh windows.
+            record(march + 100 * day, 7, 0)
+            self.assertEqual(len(json.loads(path.read_text())['calendar']['periods']), 3)
+            self.assertEqual(gw.admin_status()['usage_total']['overall']['total']['total_tokens'], 67)
+            self.assertFalse(gw.admin_status()['usage_last_month']['overall'])
+
+    def test_usage_calendar_previous_periods_survive_restart_and_account_reuse(self):
+        path = self.store.with_name('token_usage.json')
+        account = self.add_codex('first')
+        gw.ROUTES.usage.load_totals(str(path))
+        # Jan 1, 2024 is both a Monday and the first day of a new year.
+        jan = datetime.fromisoformat('2024-01-01T00:00:00+08:00').timestamp()
+        with patch.object(gw, 'now', return_value=jan - 1) as clock:
+            gw.note_success(account, None, 'gpt-6', 'chat', {'usage': {'total_tokens': 40}})
+            clock.return_value = jan
+            gw.ROUTES = gw.SessionRoutes()
+            gw.ROUTES.usage.load_totals(str(path))
+            gw.remove_account('first')
+            self.assertNotIn('first', path.read_text())
+            replacement = self.add_codex('first')
+            gw.note_success(replacement, None, 'gpt-6', 'responses', {'usage': {'total_tokens': 5}})
+            gw.ROUTES = gw.SessionRoutes()
+            gw.ROUTES.usage.load_totals(str(path))
+            status = gw.admin_status()
+            for name in ('usage_yesterday', 'usage_last_week', 'usage_last_month'):
+                usage = status[name]
+                self.assertEqual(usage['end'], jan)
+                self.assertEqual(usage['since'], jan - 1)
+                self.assertEqual(usage['overall']['removed']['total_tokens'], 40)
+                self.assertNotIn('first', usage['accounts'])
+            for name in ('usage_today', 'usage_this_week', 'usage_this_month'):
+                usage = status[name]
+                self.assertEqual(usage['start'], jan)
+                self.assertEqual(usage['accounts']['first']['total_tokens'], 5)
+                self.assertNotIn('removed', usage['overall'])
+            self.assertFalse(status['usage_5h']['overall'])
+
+    def test_usage_calendar_legacy_history_only_seeds_known_windows(self):
+        upgrade = datetime.fromisoformat('2024-05-15T14:00:00+08:00').timestamp()  # Wednesday
+        yesterday = upgrade - 86400
+        path = self.store.with_name('token_usage.json')
+        path.write_text(json.dumps({'since': yesterday, 'rows': [
+            ['overall', 'total', {'responses': 10, 'total_tokens': 100}]]}))
+        account = self.add_codex('first')
+        with patch.object(gw, 'now', return_value=upgrade) as clock:
+            gw.ROUTES.usage.load_totals(str(path))
+            status = gw.admin_status()
+            self.assertIsNone(status['usage_yesterday']['since'])
+            self.assertFalse(status['usage_yesterday']['overall'])
+            self.assertEqual(status['usage_today']['since'], upgrade)
+            self.assertFalse(status['usage_today']['overall'])
+            gw.note_success(account, None, 'gpt-6', 'chat', {'usage': {'total_tokens': 8}})
+            clock.return_value += 86400
+            gw.ROUTES = gw.SessionRoutes()
+            gw.ROUTES.usage.load_totals(str(path))
+            status = gw.admin_status()
+            self.assertEqual(status['usage_yesterday']['since'], upgrade)
+            self.assertEqual(status['usage_yesterday']['overall']['total']['total_tokens'], 8)
+            for name in ('usage_this_week', 'usage_this_month', 'usage_total'):
+                self.assertEqual(status[name]['since'], yesterday)
+                self.assertEqual(status[name]['overall']['total']['total_tokens'], 108)
+
     def test_usage_survives_restart_without_reusing_removed_account_attribution(self):
         path = self.store.with_name('token_usage.json')
         gw.ROUTES.usage.load_totals(str(path))
@@ -758,6 +975,7 @@ class GatewayTests(unittest.TestCase):
         gw.note_success(account, None, 'gpt-6', 'chat', {'usage': {'total_tokens': 40}})
         stats = gw.admin_status()['usage_total']
         self.assertTrue(stats['storage_error'])
+        self.assertTrue(gw.admin_status()['usage_today']['storage_error'])
         self.assertEqual(stats['overall']['total']['total_tokens'], 40)
         self.assertEqual(path.read_text(), 'broken history')
 
@@ -773,6 +991,18 @@ class GatewayTests(unittest.TestCase):
         restored = gw.UsageWindow(10)
         restored.load_totals(str(path))
         self.assertEqual(restored.snapshot(cumulative=True)['overall']['total']['total_tokens'], 40)
+
+        # An invalid calendar section must not get silently replaced on the next write.
+        data = json.loads(path.read_text())
+        data['calendar']['periods'][0][0] = 'broken timestamp'
+        broken = json.dumps(data)
+        path.write_text(broken)
+        meter = gw.UsageWindow(10)
+        with self.assertLogs(gw.log, 'WARNING'):
+            meter.load_totals(str(path))
+        meter.record(account, None, 'gpt-6', 'chat', {'usage': {'total_tokens': 1}})
+        self.assertTrue(meter.storage_error)
+        self.assertEqual(path.read_text(), broken)
 
     def test_usage_keeps_missing_partial_and_zero_distinct(self):
         meter = gw.UsageWindow(10)

@@ -58,6 +58,7 @@ CONSENT_SEL = ['button:has-text("Allow")', 'button:has-text("Authorize")',
 BAD_PHRASES = ["too many devices", "device limit", "maximum number of devices",
                "reached the maximum", "unusual activity", "you have been blocked",
                "account has been suspended", "account has been deactivated",
+               "deleted or deactivated", "account_deactivated", "you do not have an account",
                "verify you are human", "设备数", "设备数量", "too many requests"]
 CAPTCHA_SEL = ['iframe[src*="arkose"]', 'iframe[src*="funcaptcha"]',
                'iframe[title*="challenge"]', 'iframe[src*="captcha"]']

@@ -127,7 +127,8 @@ class NativeGatewayTests(unittest.TestCase):
         self.assertEqual((caps['object'], caps['version'], caps['model']), ('siwc.capabilities', 1, MODEL))
         self.assertEqual(caps['features'], {'route_selection': True, 'compact': True, 'single_attempt': True,
                                            'websocket_delta': gw.WS is not None,
-                                           'websocket_resume': hasattr(gw.WS, 'Recovery')})
+                                           'websocket_resume': hasattr(gw.WS, 'Recovery'),
+                                           'websocket_upstream_interrupt': hasattr(gw.WS, 'UPSTREAM_INTERRUPTED')})
         self.assertEqual(caps['routes']['codex'], {'listed': False, 'metadata': {}, 'source': 'siwc_fallback'})
         self.assertTrue(caps['routes']['siwc']['listed'])
         self.siwc['status'] = 'disabled'

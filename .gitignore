@@ -23,3 +23,6 @@ __pycache__/
 .venv/
 .pytest_cache/
 .coverage
+
+# Local Pi extension dependencies
+node_modules/

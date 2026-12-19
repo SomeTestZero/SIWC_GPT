@@ -5,6 +5,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {MODEL} from './protocol.mjs';
 import {retryTime} from './native.mjs';
 
+export const UPSTREAM_INTERRUPTED = 'WS 上游响应流已中断';
 const encoder = new TextEncoder();
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const ends = new Set(['response.completed','response.failed','response.incomplete','error']);
@@ -58,6 +59,32 @@ function accountBound(body) {
             (Array.isArray(item?.content) && item.content.some(part=>part?.file_id)));
 }
 
+// Regeneration is different from resubscribing. Only allow an exact-input
+// retry for known text/reasoning streams with no possible hosted execution.
+function localRequest(body) {
+    const local=tools=>tools===undefined || (Array.isArray(tools) && tools.every(t=>
+        t?.type==='function' || t?.type==='custom' || (t?.type==='tool_search' && t.execution==='client')));
+    return !accountBound(body) && !body.reasoning?.experimental?.persistent && local(body.tools) &&
+        body.input.every(item=>local(item?.tools));
+}
+
+function textEvent(e,first) {
+    if (first!==(e.type==='response.created') || e.error || e.response?.error) return false;
+    switch (e.type) {
+        case 'response.created': case 'response.in_progress':
+            return e.response?.status==='in_progress' && (!first || (typeof e.response.id==='string' && !!e.response.id)) &&
+                (e.response.output===undefined || (Array.isArray(e.response.output) && !e.response.output.length));
+        case 'response.output_item.added': case 'response.output_item.done':
+            return e.item?.type==='reasoning' || (e.item?.type==='message' && e.item.role==='assistant' &&
+                Array.isArray(e.item.content) && e.item.content.every(p=>p?.type==='output_text'));
+        case 'response.content_part.added': case 'response.content_part.done':
+            return e.part?.type==='output_text';
+        default:
+            return /^response\.(?:output_text|reasoning_text|reasoning_summary_text)\.(?:delta|done)$/.test(e.type) ||
+                /^response\.reasoning_summary_part\.(?:added|done)$/.test(e.type);
+    }
+}
+
 export function wsOnlyError(message='WS Only：本轮无法使用 WebSocket，未发送 HTTP 推理请求。') {
     return Response.json({error:{type:'siwc_ws_only',message}}, {status:400});
 }
@@ -69,12 +96,13 @@ function errorResponse() {
 }
 
 export class Transport {
-    constructor(report, Socket=globalThis.WebSocket, {only=false,resume=false}={}) {
+    constructor(report, Socket=globalThis.WebSocket, {only=false,resume=false,upstreamInterrupt=false}={}) {
         this.report=report;
         this.Socket=Socket;
         this.only=only;
-        this.resume=only && resume;
-        this.stats={full:0,delta:0,fallback:0,reconnect:0,resumes:0,bytes:0,fullBytes:0,input:0,read:0};
+        this.resume=resume;
+        this.upstreamInterrupt=resume && upstreamInterrupt;
+        this.stats={full:0,delta:0,fallback:0,reconnect:0,resumes:0,retries:0,bytes:0,fullBytes:0,input:0,read:0};
         this.disabled=false;
     }
     release(code=1000) {
@@ -90,8 +118,12 @@ export class Transport {
         this.cancel?.();
         this.release();
     }
-    async send(url, init, originalFetch, endpoint, signal, idleMs=300000) {
-        const fallback=()=>this.only ? wsOnlyError() : originalFetch(url,init);
+    async send(url, init, originalFetch, endpoint, signal, idleMs=300000, retryKey='') {
+        const fallback=()=>{
+            if (retryKey) return Response.json({error:{code:'siwc_ws_retry_changed',
+                message:'请求或会话条件已改变，未重试原请求。'}},{status:400});
+            return this.only ? wsOnlyError() : originalFetch(url,init);
+        };
         if (init?.signal?.aborted || signal?.aborted) throw new DOMException('Cancelled','AbortError');
         if (this.disabled || !this.Socket || this.busy || init?.method!=='POST' || typeof init.body!=='string'
             || String(url)!==endpoint) return fallback();
@@ -106,6 +138,10 @@ export class Transport {
             !Array.isArray(body.input) || !body.input.length || body.previous_response_id || body.background ||
             ['conversation','stream_id','generate','reasoning_effort','type'].some(k=>k in body)) return fallback();
         const scope=digest([endpoint,auth,sid,route,body.prompt_cache_key]);
+        // Fingerprint Pi's full body, not a socket-local delta. Never keep a
+        // second transcript or send a retry with edited input or changed scope.
+        const fingerprint=()=>createHash('sha256').update(scope).update(init.body).digest('hex');
+        if (retryKey && retryKey!==fingerprint()) return fallback();
         const signals=[...new Set([signal,init.signal].filter(Boolean))];
         const safeFallback=()=>{
             this.release();this.disabled=true;this.stats.fallback++;
@@ -113,7 +149,7 @@ export class Transport {
             return fallback();
         };
         clearTimeout(this.expiry);
-        if (this.scope!==scope || this.socket?.readyState!==1 || Date.now()-this.opened>=MAX_AGE_MS) this.release();
+        if (retryKey || this.scope!==scope || this.socket?.readyState!==1 || Date.now()-this.opened>=MAX_AGE_MS) this.release();
         const {mark,frame}=plan(body,this.last);
         let encoded=JSON.stringify(frame);
         let delta=!!frame.previous_response_id;
@@ -124,7 +160,7 @@ export class Transport {
         this.busy=true;
         return new Promise((resolve,reject)=>{
             let timer,finished=false,sent=false,delivered=false,controller;
-            let preparing=false,ticket,resuming=false,received=0,attempts=0;
+            let preparing=false,ticket,resuming=false,received=0,attempts=0,textOnly=this.upstreamInterrupt;
             const resetTimer=ms=>{
                 clearTimeout(timer);timer=setTimeout(interrupted, ms);timer.unref?.();
             };
@@ -151,18 +187,19 @@ export class Transport {
                 const err=new DOMException('Cancelled','AbortError');
                 if (delivered) controller.error(err); else reject(err);
             };
-            const stop=()=>{
+            const stop=(reason='协议异常')=>{
                 cleanup(false);
-                if (!this.only) this.disabled=true;
-                this.report('WS interrupted');
-                if (delivered) controller.error(Error('WS interrupted; not replayed'));
+                if (!this.only && !this.resume) this.disabled=true;
+                this.report('WS 中断：'+reason);
+                if (delivered) controller.error(Error(`WS interrupted; not replayed（${reason}）`));
                 else resolve(sent ? errorResponse() : wsOnlyError('WebSocket 无法连接或重连次数已用尽，未回退 HTTP。'));
             };
             // A lost connection is not a negative acknowledgement. Once sent,
             // only subscribe to the old request; never send another create unless
             // the gateway explicitly confirms that the old one did not execute.
             const reconnect=()=>{
-                if ((sent && !ticket) || attempts>=BACKOFF.length) {stop();return;}
+                if (sent && !ticket) {stop('网关不支持断线续收');return;}
+                if (attempts>=BACKOFF.length) {stop('重连次数已用尽');return;}
                 detach(false,sent);
                 fresh=true;preparing=false;resuming=sent;
                 if (!resuming) {
@@ -176,13 +213,14 @@ export class Transport {
             };
             const interrupted=()=>{
                 if (finished) return;
-                if (this.only) {reconnect();return;}
+                if (this.only || retryKey || (sent && ticket)) {reconnect();return;}
                 if (!sent) {cleanup(false);resolve(safeFallback());return;}
-                stop();
+                stop('网关不支持断线续收');
             };
             const submit=()=>{
                 sent=true;this.last=undefined;
                 try {ws.send(encoded);} catch {interrupted();return;}
+                if (retryKey) this.stats.retries++;
                 this.stats[delta?'delta':'full']++;
                 this.stats.bytes+=Buffer.byteLength(encoded);this.stats.fullBytes+=Buffer.byteLength(init.body);
                 this.report(delta?'WS Δ':'WS full');resetTimer(idleMs||300000);
@@ -209,17 +247,26 @@ export class Transport {
                     }
                     preparing=false;ticket=e.id;submit();return;
                 }
+                if (resuming && delivered && this.upstreamInterrupt && e.type==='siwc.ws.interrupted') {
+                    // Only after *all* missing frames, including possible tool calls.
+                    // An in-band error lets Pi drain queued text; controller.error()
+                    // would discard the tail replayed just before this marker.
+                    const eligible=!retryKey && controller.desiredSize>0 && textOnly && localRequest(body);
+                    this.report(UPSTREAM_INTERRUPTED,eligible ? fingerprint() : undefined);
+                    e={type:'error',code:'siwc_ws_interrupted',message:UPSTREAM_INTERRUPTED};
+                }
+                if (e.type==='siwc.ws.unknown') {stop('续收记录不可用，结果未知');return;}
                 const code=e.error?.code ?? e.response?.error?.code ?? e.code;
                 const unavailable=e.type==='siwc.ws.unavailable';
-                const lost=delta && code==='previous_response_not_found' && (this.only ?
-                    e.type==='error' && !e.response && !e.response_id : ['error','response.failed'].includes(e.type));
-                if (!delivered && (unavailable || (this.only && lost) ||
+                const lost=delta && code==='previous_response_not_found' && e.type==='error' && !e.response && !e.response_id;
+                if (!delivered && (unavailable || lost ||
                     (e.type==='error' && e.code==='siwc_ws_busy')) && accountBound(body)) {
                     cleanup(false);
                     resolve(Response.json({error:{code:'siwc_ws_bound',message:'本轮引用账号专属资源，未自动重发。'}},
                         {status:400}));return;
                 }
                 if (sent && !delivered && (unavailable || lost)) {
+                    if (retryKey) {stop('原请求重试未成功');return;}
                     if (this.only) {sent=false;reconnect();return;}
                     cleanup(false);
                     if (!fresh && unavailable) resolve(this.send(url,init,originalFetch,endpoint,signal,idleMs));
@@ -230,7 +277,7 @@ export class Transport {
                 if (e.type==='error' && e.code==='siwc_ws_busy') {
                     // Old gateways also used this code for response.failed. Require
                     // explicit pre-generation confirmation. Only Pi owns retries.
-                    if (sent && !delivered && e.status_code===429 && e.retryable===true) {
+                    if (!retryKey && sent && !delivered && e.status_code===429 && e.retryable===true) {
                         cleanup(false);this.report('WS 429');
                         const at=Math.max(retryTime(e.headers,e),retryTime({},e.error));
                         const retry=at ? {'retry-after-ms':String(Math.max(1,at-Date.now()))} : {};
@@ -247,7 +294,8 @@ export class Transport {
                     delivered=true;
                     resolve(new Response(bodyStream,{headers:{'content-type':'text/event-stream','x-siwc-transport':delta?'ws-delta':'ws-full'}}));
                 }
-                if (controller.desiredSize<=0) {stop();return;}
+                if (controller.desiredSize<=0) {stop('接收缓冲区已满');return;}
+                textOnly &&= textEvent(e,received===0);
                 received++;
                 controller.enqueue(encoder.encode(`data: ${JSON.stringify(e)}\n\n`));
                 if (!ends.has(e.type)) return;

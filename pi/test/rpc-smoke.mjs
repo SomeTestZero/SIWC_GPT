@@ -32,16 +32,17 @@ const server=createServer(async(req,res)=>{
         const hook=whileStreaming;whileStreaming=undefined;
         try {await hook();} catch (e) {errors.push(e.message);}
     }
-    const output=typeof next==='string'?[{type:'message',role:'assistant',phase:'final_answer',status:'completed',id:'msg_'+id,
-        content:[{type:'output_text',text:next,annotations:[]}]}]:next;
+    const reply=typeof next==='string'?{output:[{type:'message',role:'assistant',phase:'final_answer',status:'completed',id:'msg_'+id,
+        content:[{type:'output_text',text:next,annotations:[]}]}]}:Array.isArray(next)?{output:next}:next;
+    const {output,status='completed'}=reply;
     res.writeHead(200,{'Content-Type':'text/event-stream'});
     const emit=e=>res.write('data: '+JSON.stringify(e)+'\n\n');
     emit({type:'response.created',response:{id,model:MODEL,status:'in_progress',output:[]}});
     output.forEach((item,output_index)=>{
         for(const type of ['response.output_item.added','response.output_item.done'])emit({type,item,output_index});
     });
-    emit({type:'response.completed',response:{id,model:MODEL,status:'completed',reasoning:requests.at(-1).body.reasoning,
-        service_tier:'default',output,usage:{input_tokens:50,output_tokens:5,total_tokens:55}}});
+    emit({type:'response.'+status,response:{id,model:MODEL,status,reasoning:requests.at(-1).body.reasoning,
+        service_tier:'default',usage:{input_tokens:50,output_tokens:5,total_tokens:55},...reply}});
     res.end('data: [DONE]\n\n');
 });
 let child;
@@ -51,12 +52,13 @@ try {
     const wsOnly=wsPort && process.env.SIWC_WS_TEST_ONLY==='1';
     const wsRetry=wsPort && process.env.SIWC_WS_TEST_RETRY==='1';
     const wsClock=wsPort && process.env.SIWC_WS_TEST_CLIENT==='1';
+    const wsInterrupt=wsPort && process.env.SIWC_WS_TEST_INTERRUPT==='1';
     const attempts=[],outcomes=[],rejections=[],executions=[],startedFailures=[];
     const baseUrl=`http://127.0.0.1:${wsPort || server.address().port}/v1`;
     const model={id:MODEL,reasoning:true,contextWindow:872000,maxTokens:128000,input:['text','image'],
         thinkingLevelMap:{off:null,max:'max'},compat:{supportsDeveloperRole:false,supportsStrictMode:false}};
     await writeFile(join(tmp,'models.json'),JSON.stringify({providers:{[PROVIDER]:{api:API,apiKey:wsPort?'test':'fixture',baseUrl,models:[model]}}}));
-    const retry=wsRetry || wsClock ? {enabled:true,baseDelayMs:10} : {enabled:false};
+    const retry=wsRetry || wsClock || wsInterrupt ? {enabled:true,baseDelayMs:10} : {enabled:false};
     await writeFile(join(tmp,'settings.json'),JSON.stringify({retry,defaultThinkingLevel:'max'}));
     await writeFile(join(tmp,'siwc-astra.json'),JSON.stringify({ws:wsOnly?'only':true,fast:true,compact:wsPort?'off':'codex'}));
     await writeFile(join(tmp,'note.txt'),'offline');
@@ -64,7 +66,7 @@ try {
     // Mirror a global installation inside the isolated agent directory. Do not discover user packages.
     const extensionDir=join(tmp,'extensions','siwc-astra');
     await mkdir(extensionDir,{recursive:true});
-    for (const name of ['index.ts','protocol.mjs','media.mjs','transport.mjs','native.mjs']) {
+    for (const name of ['index.ts','protocol.mjs','media.mjs','transport.mjs','native.mjs','tools.mjs','patch.mjs']) {
         await copyFile(join(dirname(resolve(extension)),name),join(extensionDir,name));
     }
     const env={HOME:tmp,USERPROFILE:tmp,TEMP:tmp,TMP:tmp,PI_CODING_AGENT_DIR:tmp,PI_OFFLINE:'1'};
@@ -79,9 +81,14 @@ try {
     lines.on('line',line=>{
         const e=JSON.parse(line);
         if (e.type==='extension_error') errors.push(e.error);
+        if (wsInterrupt && whileStreaming && e.type==='message_start' && e.message?.role==='assistant') {
+            const hook=whileStreaming;whileStreaming=undefined;
+            hook().catch(err=>errors.push(err.message));
+        }
         if (e.type==='message_end' && e.message?.stopReason==='error') {
             if ((wsRetry || wsClock) && /429/.test(e.message.errorMessage)) rejections.push(e.message.errorMessage);
             else if (wsRetry && /siwc_ws_busy/.test(e.message.errorMessage)) startedFailures.push(e.message.errorMessage);
+            else if (wsInterrupt && /WS 上游响应流已中断/.test(e.message.errorMessage)) startedFailures.push(e.message.errorMessage);
             else errors.push(e.message.errorMessage);
         }
         if (e.type==='auto_retry_start') attempts.push([e.attempt,e.maxAttempts]);
@@ -105,7 +112,7 @@ try {
     const cmd=msg=>rpc('prompt',msg),ask=msg=>rpc('prompt',msg,true);
     const {commands}=await rpc('get_commands');
     for (const name of ['persistent','goal','fast','ultra','vision','verbosity','astra-route','astra-reset',
-        'astra-media','astra-save-image','capabilities','astra-compact','astra-schema','native-tools','astra-ws']) {
+        'astra-media','astra-save-image','capabilities','astra-compact','astra-schema','native-tools','astra-ws','astra-tools']) {
         assert.equal(commands.filter(c=>c.name===name).length,1,'missing or duplicate /'+name);
     }
     await cmd('/capabilities local');
@@ -124,6 +131,20 @@ try {
         await cmd('/astra-ws on');assert(!ui.at(-1).includes('WS Only'));
         await cmd('/astra-ws only');assert.match(ui.at(-1),/WS Only/);
         console.log('PASS: WS Only resumes a partial stream, executes one tool, restores full WS then delta');
+    } else if (wsInterrupt) {
+        await ask('read once, then retry the failed request');
+        await cmd('/astra-ws status');
+        assert.match(ui.at(-1),/全量 3 · 增量 0 · 回退 0 · 重连 2 · 恢复 1 · 原请求重试 1/,JSON.stringify(ui));
+        await cmd('/astra-ws only');
+        await ask('two upstream drops must stop after one retry');
+        await ask('do not retry an incomplete tool call');
+        whileStreaming=()=>rpc('prompt','explicit follow-up',false,'followUp');
+        await ask('queued user input takes priority');
+        await cmd('/astra-ws status');
+        assert.match(ui.at(-1),/WS Only .*回退 0 · 重连 4 · 恢复 0 · 原请求重试 1/,JSON.stringify(ui));
+        assert.equal(startedFailures.length,5);assert.deepEqual(executions,['read']);assert.deepEqual(attempts,[]);
+        assert.equal(ui.filter(m=>m.includes('重试原请求一次')).length,2);
+        console.log('PASS: both WS modes retry the original request once; incomplete calls and queued input block retry');
     } else if (wsClock) {
         await cmd('/persistent client 2');await ask('check the clock');await ask('back to normal');
         assert.deepEqual(executions,['curr_time']);assert.deepEqual(attempts,[[1,3]]);
@@ -165,12 +186,12 @@ try {
     } else {
     const preferences=join(tmp,'siwc-astra.json');
     const prefs=async()=>JSON.parse(await readFile(preferences,'utf8'));
-    // Simulate a separate update after session start. Never save the temporary WS off.
+    // Each command must preserve independent edits made since session start.
     const shared={ws:true,fast:true,compact:'codex',extra:{local:true}};
     await writeFile(preferences,'\uFEFF'+JSON.stringify(shared));
     await cmd('/astra-ws off');await cmd('/fast off');
     assert.match(ui.at(-1),/已保存/);
-    assert.deepEqual(await prefs(),{...shared,fast:false});
+    assert.deepEqual(await prefs(),{...shared,ws:false,fast:false});
     await cmd('/fast status');assert.match(ui.at(-1),/请求：关.*默认：关/);
     await cmd('/astra-compact status');assert.match(ui.at(-1),/codex.*90%.*784800/);
     replies.push('ordinary');await ask('hi');
@@ -180,7 +201,9 @@ try {
     await cmd('/astra-reset');assert(!ui.at(-1).includes('Fast?'));
     await rpc('new_session');
     await cmd('/fast status');assert.match(ui.at(-1),/请求：关.*默认：关/);
-    await cmd('/fast on');assert.deepEqual(await prefs(),shared);
+    await cmd('/fast on');assert.deepEqual(await prefs(),{...shared,ws:false});
+    await cmd('/astra-reset');assert(!ui.at(-1).includes('WS?'));
+    await cmd('/astra-ws on');assert.deepEqual(await prefs(),shared);
     await cmd('/astra-reset');assert(ui.at(-1).includes('WS? · Fast?'));
     await cmd('/astra-route siwc');await cmd('/verbosity high');await cmd('/persistent native');
     replies.push([{type:'reasoning_deadline',id:'dl_abc',deadline:new Date(Date.now()+86400000).toISOString()},
@@ -194,8 +217,8 @@ try {
         assert.equal(r.body.reasoning.experimental.persistent.deadline,'24h');assert(r.body.tools.some(t=>t.type==='clock'));
     }
     assert.equal(ui.filter(msg=>msg.includes('上游返回 default')).length,1);
-    assert.equal(ui.filter(msg=>msg.includes('保持 SSE')).length,1);
-    assert.equal(handshakes,2,'one route probe and one WS probe');
+    assert.equal(ui.filter(msg=>msg.includes('保持 SSE')).length,2);
+    assert.equal(handshakes,3,'one manual WS enable, one route probe and one WS probe');
     assert.deepEqual(requests[2].body.input.slice(-4).map(x=>x.type),['reasoning_deadline','current_time_reminder','function_call','function_call_output']);
     await cmd('/astra-reset');replies.push('run the next check\n[[ASTRA:CONTINUE]]','done');
     await ask('/goal verify locally');assert.equal(requests.length,5,JSON.stringify(ui));
@@ -218,7 +241,7 @@ try {
     assert.equal(requests[9].body.reasoning.experimental.persistent.deadline,'24h');
     assert.equal(requests[10].body.reasoning.effort,'max');
     assert(!requests[10].body.input.some(i=>i.type==='reasoning_deadline'));
-    assert.equal(handshakes,4,'no repeated WS probes after fallback until reset');
+    assert.equal(handshakes,5,'no repeated WS probes after fallback until reset');
     await cmd('/astra-route auto');
     await cmd('/persistent client 2');
     assert(ui.at(-1).includes('Pi 时限 2min'),JSON.stringify(ui));
@@ -243,7 +266,7 @@ try {
     assert.equal(requests[14].body.reasoning.effort,'disabled');assert.equal(requests[15].body.reasoning.effort,'max');
     assert(!requests[15].body.tools.some(t=>t.name==='curr_time'));
     assert(!JSON.stringify(requests[15].body.input).includes('For this task only: started'));
-    await cmd('/astra-compact auto');
+    await cmd('/astra-compact auto');assert.equal((await prefs()).compact,'auto');
     const compact={type:'compaction',id:'cmp_rpc',encrypted_content:'fixture'};
     replies.push([compact,{type:'message',role:'assistant',phase:'final_answer',status:'completed',id:'msg_compacted',
         content:[{type:'output_text',text:'compacted',annotations:[]}]}], 'follow-up');
@@ -256,21 +279,39 @@ try {
     const now={...compact,id:'cmp_now',encrypted_content:'manual'};
     const ack={type:'message',role:'assistant',phase:'final_answer',status:'completed',id:'msg_now',
         content:[{type:'output_text',text:'OK',annotations:[]}]};
+    const removals=['organization_mismatch','prefix_mismatch'].map((reason,i)=>
+        ({type:'reasoning',action:'removed',id:'rs_'+i,reason}));
     const beforeNow=requests.length;
-    replies.push([now,ack]);await ask('/astra-compact now');
+    replies.push({output:[now,ack],input_transformations:removals,
+        usage:{input_tokens:300000,output_tokens:515,output_tokens_details:{reasoning_tokens:512},total_tokens:300515}});
+    await ask('/astra-compact now');assert.equal((await prefs()).compact,'auto');
     assert.equal(requests.length,beforeNow+1);
     const manual=requests.at(-1).body;
     assert.deepEqual(manual.context_management,[{type:'compaction',compact_threshold:2048}]);
     assert(manual.input.some(x=>x.id===compact.id));
-    assert.deepEqual(manual.tools,[]);assert.equal(manual.max_output_tokens,256);
+    assert.deepEqual(manual.tools,[]);assert.equal(manual.max_output_tokens,16384);
+    assert.equal(manual.reasoning.effort,'low');
     assert.match(ui.at(-1),/已确认本次原生加密压缩/);
     await cmd('/astra-compact status');assert.match(ui.at(-1),/auto.*已确认加密压缩 2 次/);
     replies.push('OK');await ask('/astra-compact now'); // An assistant acknowledgement is NOT confirmation.
-    assert.match(ui.at(-1),/本次未确认原生压缩/);
+    assert.match(ui.at(-1),/本次未确认原生压缩.*未返回.*加密压缩项/);
+    // Even an OK and a streamed compaction item must not replace the last good
+    // window if the upstream finally reports max_output_tokens.
+    const beforeShort=requests.length;
+    replies.push({status:'incomplete',incomplete_details:{reason:'max_output_tokens'},
+        output:[{...ack,id:'msg_short'},{...now,id:'cmp_short'}],
+        input_transformations:removals,
+        usage:{input_tokens:300000,output_tokens:16383,output_tokens_details:{reasoning_tokens:16380},total_tokens:316383}});
+    await ask('/astra-compact now');
+    assert.equal(requests.length,beforeShort+1);
+    assert.match(ui.at(-1),/本次未确认原生压缩.*max_output_tokens.*16383.*16380.*没有改用 Pi 摘要/);
+    await cmd('/astra-compact status');assert.match(ui.at(-1),/auto.*已确认加密压缩 2 次/);
     replies.push('next');await ask('continue after manual compaction');
     const after=requests.at(-1).body;
     assert.deepEqual(after.context_management,[{type:'compaction'}]);
     assert(after.tools.some(t=>t.name==='read'));
+    assert.equal(after.reasoning.effort,'max');assert.equal(after.max_output_tokens,requests[0].body.max_output_tokens);
+    assert(!after.input.some(x=>x.id==='cmp_short'));
     assert(after.input.some(x=>x.id===now.id));assert(!after.input.some(x=>x.id===compact.id));
     assert(!JSON.stringify(after.input).includes('compact this history'));
     await cmd('/astra-compact off');replies.push('ordinary');await ask('full history');
@@ -286,7 +327,11 @@ try {
     assert(requests.at(-1).body.tools.some(t=>t.name==='read'));
     await cmd('/astra-compact off');replies.push('reset');await ask('after explicit off');
     assert(!requests.at(-1).body.input.some(x=>x.type==='compaction'));
-    await cmd('/astra-reset');await cmd('/astra-compact status');assert.match(ui.at(-1),/codex.*784800/);
+    await cmd('/astra-reset');await cmd('/astra-compact status');assert.match(ui.at(-1),/关闭/);
+    assert.equal((await prefs()).compact,'off');
+    await cmd('/astra-compact 200000');await cmd('/astra-reset');await cmd('/astra-compact status');
+    assert.match(ui.at(-1),/固定阈值 200000/);assert.equal((await prefs()).compact,'200000');
+    await cmd('/astra-compact codex');assert.deepEqual(await prefs(),shared);
     for (const invalid of ['{','[]','null']) {
         await writeFile(preferences,invalid);
         await cmd('/fast off');assert.match(ui.at(-1),/未保存/);
@@ -298,6 +343,7 @@ try {
     await rpc('new_session');await cmd('/fast');assert.match(ui.at(-1),/请求：关.*默认：关/);
     const sent=requests.length;
     await cmd('/astra-ws only');assert.match(ui.at(-1),/WS Only 已阻止/);
+    assert.deepEqual(await prefs(),{fast:false,ws:'only'});
     await ask('must not use HTTP');
     await cmd('/astra-ws status');assert.match(ui.at(-1),/WS Only/);
     assert.equal(requests.length,sent);

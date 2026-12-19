@@ -48,6 +48,18 @@ test('dormant by default and scoped to an exact provider, API and model',async()
     h.ctx.model=model;h.emit('session_tree');await h.begin();assert.equal(h.request(),undefined);
 });
 
+test('a matching error string alone never authorizes a WS retry',async()=>{
+    const h=harness();await h.begin();
+    const error={role:'assistant',api:API,provider:PROVIDER,model:MODEL,stopReason:'error',timestamp:123,
+        errorMessage:'WS 上游响应流已中断',responseId:'old',content:[
+            {type:'thinking',thinking:'private',thinkingSignature:'opaque'},
+            {type:'text',text:'visible',textSignature:'foreign'}]};
+    h.emit('message_start',{message:user});
+    await h.emit('turn_end',{outcome:'error',message:error,messageEntryId:'err',toolResults:[]});
+    assert.equal(h.settle({outcome:'error'}),undefined);
+    assert.deepEqual(h.sent,[]);
+});
+
 test('native mode cannot be armed silently via an old gateway or a missing credential',async()=>{
     const h=harness();h.ctx.modelRegistry={getApiKeyAndHeaders:async()=>({ok:false})};
     await h.cmd('astra-route','siwc');await h.cmd('persistent','native');await h.begin();

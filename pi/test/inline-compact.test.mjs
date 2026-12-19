@@ -94,14 +94,14 @@ function harness(contextWindow=872000) {
         await events.turn_end({outcome:'completed',message:{role:'assistant',content:[],responseId:reply.id,stopReason:'stop'}},ctx);
         events.agent_settled({aborted:false},ctx);
     };
-    const now=async(input,check)=>{
+    const now=async(input,check,overrides={})=>{
         const index=sent.length;
         ctx.waitForIdle=async()=>{
             const {message,options}=sent[index];
             assert.equal(options.triggerTurn,true);assert.equal(message.display,false);
             await events.before_agent_start({messageType:'custom',message},ctx);
             events.turn_start({},ctx);
-            const payload={model:MODEL,input,tools:[{type:'function',name:'read'}],tool_choice:'required'};
+            const payload={model:MODEL,input,tools:[{type:'function',name:'read'}],tool_choice:'required',...overrides};
             await check(events.before_provider_request({payload},ctx));
             assert.equal(payload.tools.length,1);
         };
@@ -130,6 +130,20 @@ test('now overrides one turn without resetting the mode, consuming a preset or r
         assert.equal(next.context_management[0].compact_threshold,threshold);
         assert.deepEqual(next.input,[rules,compact,config,answer,query]);
         assert.equal(events.session_before_compact({reason:'threshold'},ctx),undefined);
+    }
+});
+
+test('now budgets for reasoning without raising smaller limits or mutating Pi settings',async()=>{
+    const reasoning=Object.freeze({effort:'max',summary:'auto'});
+    for (const [modelMax,limit,expected] of [[128000,128000,16384],[128000,undefined,16384],[4096,undefined,4096],[128000,192,192]]) {
+        const {now,ctx,complete}=harness();
+        ctx.model.maxTokens=modelMax;
+        await now(source,async body=>{
+            assert.equal(body.max_output_tokens,expected);
+            assert.deepEqual(body.reasoning,{effort:'low',summary:'auto'});
+            assert.equal(body.reasoning_effort,undefined);
+            await complete();
+        },{reasoning,reasoning_effort:'max',max_output_tokens:limit});
     }
 });
 

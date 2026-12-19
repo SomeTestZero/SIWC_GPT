@@ -11,7 +11,7 @@ const done={type:'response.completed',response:{id:'resp_1',status:'completed',o
 const follow={...base,input:[msg,output,{role:'user',content:'next'}]};
 
 function fixture(settings) {
-    const calls=[], fallback=[], labels=[], connections=[];
+    const calls=[], fallback=[], labels=[], connections=[], retryKeys=[];
     class Mock {
         constructor(endpoint,options) {
             this.readyState=0;this.options=options;connections.push(this);
@@ -21,10 +21,10 @@ function fixture(settings) {
         emit(data){this.onmessage?.({data:JSON.stringify(data)});}
         close(){this.readyState=3;this.onclose?.();}
     }
-    const tr=new Transport(x=>labels.push(x),Mock,settings);
-    const request=(body,extra={},signal)=>tr.send(url,{method:'POST',body:JSON.stringify(body),headers:{authorization:'Bearer test','session-id':'session',...extra}},
-        async(u,init)=>{fallback.push(JSON.parse(init.body));return new Response('http');},url,signal);
-    return {tr,request,calls,connections,fallback,labels};
+    const tr=new Transport((x,key)=>{labels.push(x);if (key) retryKeys.push(key);},Mock,settings);
+    const request=(body,extra={},signal,retryKey)=>tr.send(url,{method:'POST',body:JSON.stringify(body),headers:{authorization:'Bearer test','session-id':'session',...extra}},
+        async(u,init)=>{fallback.push(JSON.parse(init.body));return new Response('http');},url,signal,undefined,retryKey);
+    return {tr,request,calls,connections,fallback,labels,retryKeys};
 }
 
 test('only exact input lineage, matching settings, complete reply and new items get a delta',()=>{
@@ -172,9 +172,9 @@ test('WS Only retries a definitively rejected delta as full input, without an HT
     }
 });
 
-test('WS Only uses a read-only subscription after submission, preserving stream offsets across reconnects',async t=>{
+for (const only of [false,true]) test('WS '+(only?'Only':'on')+' preserves stream offsets across read-only reconnects',async t=>{
     t.mock.timers.enable({apis:['setTimeout']});
-    const f=fixture({only:true,resume:true});const p=f.request(base);await Promise.resolve();
+    const f=fixture({only,resume:true});const p=f.request(base);await Promise.resolve();
     const ws=f.connections[0];assert.deepEqual(f.calls,[{type:'siwc.ws.prepare'}]);ws.emit(ready);
     ws.emit({type:'response.created',response:{id:'r'}});const response=await p;ws.close();
     for(const [i,delay] of [2000,4000].entries()) {
@@ -188,6 +188,96 @@ test('WS Only uses a read-only subscription after submission, preserving stream 
     assert.equal(data.match(/data: /g).length,3);assert.match(data,/abc/);
     assert.equal(f.tr.stats.resumes,1);assert.equal(f.tr.socket,undefined);
     assert.equal(f.calls.filter(c=>c.type==='response.create').length,1);assert.deepEqual(f.fallback,[]);
+});
+
+test('only a scoped upstream-loss marker after text/reasoning can authorize an exact retry',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const created={type:'response.created',response:{id:'r',status:'in_progress'}};
+    const interrupted={type:'siwc.ws.interrupted'};
+    const fn={type:'function',name:'read'};
+    for (const [name,opts] of Object.entries({
+        text:{ok:true,event:{type:'response.output_text.delta',delta:'hello'}},
+        thinking:{ok:true,event:{type:'response.output_item.added',item:{type:'reasoning'}}},
+        clientSearch:{ok:true,body:{tools:[fn,{type:'tool_search',execution:'client'}]}},
+        unknown:{marker:{type:'siwc.ws.unknown'}}, legacy:{cap:false}, direct:{direct:true},
+        partialCall:{event:{type:'response.function_call_arguments.delta',delta:'{'}},
+        searchCall:{event:{type:'response.output_item.done',item:{type:'tool_search_call'}}},
+        customCall:{event:{type:'response.output_item.added',item:{type:'custom_tool_call'}}},
+        unrecognized:{event:{type:'response.new_event'}},
+        refusal:{event:{type:'response.refusal.delta'}},
+        file:{body:{input:[{role:'user',content:[{file_id:'file-1'}]}]}},
+        hosted:{body:{tools:[fn,{type:'web_search'}]}},
+        lateHosted:{body:{input:[msg,{type:'additional_tools',tools:[{type:'image_generation'}]}]}},
+        serverSearch:{body:{tools:[{type:'tool_search',execution:'server'}]}},
+        persistent:{body:{reasoning:{experimental:{persistent:{deadline:'24h'}}}}},
+    })) {
+        const f=fixture({resume:true,upstreamInterrupt:opts.cap!==false});
+        const p=f.request({...base,tools:[fn],...opts.body});await Promise.resolve();
+        const ws=f.connections[0];ws.emit(ready);ws.emit(created);const res=await p;
+        if (!opts.direct) {ws.close();t.mock.timers.tick(2000);await Promise.resolve();}
+        // Check even events that arrived only on the recovery socket.
+        if (opts.event) f.connections.at(-1).emit(opts.event);
+        f.connections.at(-1).emit(opts.marker??interrupted);
+        if (opts.direct || opts.cap===false || opts.marker) await assert.rejects(res.text(),/not replayed/);
+        else {
+            const events=(await res.text()).trim().split('\n\n').map(s=>JSON.parse(s.slice(6)));
+            if (opts.event) assert.deepEqual(events.at(-2),opts.event);
+            assert.equal(events.at(-1).code,'siwc_ws_interrupted');
+        }
+        assert.equal(f.retryKeys.length,opts.ok?1:0,name);
+        assert.equal(f.calls.filter(c=>c.type==='response.create').length,1);assert.deepEqual(f.fallback,[]);
+        f.tr.dispose();
+    }
+});
+
+test('a failed delta retries the identical full input only, without a stale id, new message or changed scope',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const f=fixture({resume:true,upstreamInterrupt:true});
+    const first=f.request(base);await Promise.resolve();const ws=f.connections[0];
+    ws.emit(ready);ws.emit(done);await (await first).text();
+    const p=f.request(follow);ws.emit(ready);
+    assert.equal(f.calls.at(-1).previous_response_id,'resp_1');
+    ws.emit({type:'response.created',response:{id:'partial',status:'in_progress'}});
+    ws.close();t.mock.timers.tick(2000);await Promise.resolve();
+    f.connections[1].emit({type:'siwc.ws.interrupted'});await (await p).text();
+    const [key]=f.retryKeys;assert.match(key,/^[a-f0-9]{64}$/);
+    for (const [body,headers] of [
+        [{...follow,input:[...follow.input,msg]},{}],[{...follow,max_output_tokens:123},{}],
+        [follow,{'session-id':'other'}],[follow,{authorization:'Bearer changed'}],[follow,{'x-siwc-upstream':'codex'}],
+    ]) {
+        const rejected=await f.request(body,headers,undefined,key);
+        assert.equal(rejected.status,400);assert.match(await rejected.text(),/siwc_ws_retry_changed/);
+    }
+    assert.equal(f.connections.length,2);assert.equal(f.tr.stats.retries,0);
+    const retry=f.request(follow,{},undefined,key);await Promise.resolve();
+    const fresh=f.connections[2];fresh.emit(ready);
+    assert.deepEqual(f.calls.at(-1),plan(follow).frame);
+    fresh.emit(done);await (await retry).text();
+    assert.equal(f.tr.stats.retries,1);assert.deepEqual(f.fallback,[]);f.tr.dispose();
+});
+
+test('WS on can fall back before create, but never after a lost submission or cancelled resume',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const pre=fixture({resume:true});
+    const pending=pre.request(base);await Promise.resolve();pre.connections[0].close();
+    assert.equal(await (await pending).text(),'http');assert.deepEqual(pre.calls,[{type:'siwc.ws.prepare'}]);
+    for(const cancel of [true,false]) {
+        const f=fixture({resume:true,upstreamInterrupt:true}),ac=new AbortController();
+        const p=f.request(base,{},ac.signal);await Promise.resolve();
+        const ws=f.connections[0];ws.emit(ready);ws.close();
+        if (cancel) {ac.abort();await assert.rejects(p,{name:'AbortError'});}
+        else {
+            for (const delay of [2000,4000,8000]) {
+                t.mock.timers.tick(delay);await Promise.resolve();
+                assert.equal(f.calls.at(-1).type,'siwc.ws.resume');f.connections.at(-1).close();
+            }
+            assert.equal((await p).status,400);
+        }
+        t.mock.timers.tick(60000);
+        assert.equal(f.connections.length,cancel?1:4);
+        assert.equal(f.calls.filter(c=>c.type==='response.create').length,1);
+        assert.deepEqual(f.fallback,[]);assert.deepEqual(f.retryKeys,[]);f.tr.dispose();
+    }
 });
 
 test('WS Only permits a new create only after recovery proves an incomplete upload',async t=>{

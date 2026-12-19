@@ -38,13 +38,16 @@ docker run --rm --network host \
   脚本在 1455 起临时接收服务，并监听 request 事件双保险。
 - 回调页的 `favicon.ico` 也请求 1455，会覆盖真回调；只接受含 `code=` 且 `state=` 的 URL。
 - SIWC 回调 host 是 `127.0.0.1:1455`，Codex 是 `localhost:1455`；`login_submit` 只解析 query。
+- 上游封号页措辞是 "it has been deleted or deactivated" + 诊断区 `error_code: account_deactivated`，
+  旧短语 "account has been deactivated" 匹配不上；已加入 `BAD_PHRASES`，命中立即报 blocked 并存截图。
+  封号是账号级的，relogin 救不回：应移除出池并把凭证行加 `#` 注释（保留卡密记录、停止无效重试）。
 
 ## 上游提示词缓存结论（实测）
 
 | 通道 | body `prompt_cache_key` | `session_id` 请求头 | 结论 |
 | --- | --- | --- | --- |
-| SIWC（api.openai.com/v1，订阅共享） | 0 写入 | 0 写入 | 上游不提供缓存，网关无可修复项 |
-| Codex（chatgpt.com/backend-api/codex） | 0 写入 | 同 session 第二次 `cached_tokens=4096`（4k 前缀） | 有缓存，**只认 session_id 头** |
+| SIWC（api.openai.com/v1，订阅共享） | 早期 HTTP 样本读取 0 | 早期 HTTP 样本读取 0 | 不能推广到所有请求；[WS 增量对照](websocket.md)曾读到缓存 |
+| Codex（chatgpt.com/backend-api/codex） | 单独使用时该样本读取 0 | 同 session 第二次 `cached_tokens=4096`（4k 前缀） | 保留稳定的 session_id 头；不能由此断言上游忽略所有 body 缓存参数 |
 
 - 两通道 `store:true` 均被 400 拒绝（"Store must be set to false"）；网关强制
   `store:false` 是上游要求，不是缓存失效原因。
@@ -54,7 +57,7 @@ docker run --rm --network host \
   siwc 不加（加了也无效）。离线测试：
   `test_codex_headers_carry_stable_session_id_for_prompt_cache`。
   部署后经网关复测（3.8k 前缀）：responses 第二次与 chat 均 `cached_tokens=3712`，修复生效。
-- 额度含义：codex 长上下文 agent 场景命中后前缀按缓存价计量；siwc 全价。
+- 额度含义：缓存读取不代表免费；不要用单次读取 0 推断通道费率。见[管理页统计口径](../README.md#集中看已用额度和缓存)。
   [会话路由](../README.md#pi-与会话路由)在网关本地用 `prompt_cache_key` 等标识绑定账号，
   与上游缓存使用的 `session_id` 头相互独立。新会话优先 Codex，已回退 SIWC 的会话不主动切回。
   跨组织换号时，上游可能在 `input_transformations` 中以 `organization_mismatch` 移除加密推理项，
@@ -94,5 +97,4 @@ docker run --rm --network host \
   （页面脱敏显示）。
 - `probe_quota()` 存原始 sources + 结构化 `summary`；后台每 `SIWC_QUOTA_INTERVAL`
   （默认 600s）自动探测 codex 账号；页面“刷新额度”手动触发。
-- 页面展示：5h/7d 已用% · 5h 重置时间 · 地区/注册/脱敏手机 · credits 余额 ·
-  不可用模型。SIWC 上游仍不提供额度与缓存（见上表）。
+- 管理页在同一张表展示各账号的 5h/7d 已用比例（已用 / 100%）、重置时间、credits 和探测状态。地区、注册、脱敏手机和模型详情仍在账号卡片。SIWC 没有可比额度快照时显示未知。

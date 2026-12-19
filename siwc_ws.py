@@ -26,6 +26,7 @@ LIMIT = 128 * 1024 * 1024
 UPLOAD_LIMIT = 120
 UPLOAD_IDLE = 30
 DETACH_GRACE = 45
+UPSTREAM_INTERRUPTED = 'siwc.ws.interrupted'
 IDLE = 240
 MAX_AGE = 40 * 60
 SLOTS = threading.BoundedSemaphore(12)
@@ -42,8 +43,9 @@ class Refused(Exception):
 
 
 class Closed(Exception):
-    def __init__(self, clean=False):
-        self.clean = clean
+    def __init__(self, code=None):
+        self.code = code
+        self.clean = code in (1000, 1001, 1005)
 
 
 def encode(value):
@@ -77,7 +79,7 @@ class Socket:
             elif isinstance(event, ws.Pong):
                 continue
             elif isinstance(event, ws.CloseConnection):
-                raise Closed(clean=event.code in (1000, 1001, 1005))
+                raise Closed(event.code)
             elif isinstance(event, ws.TextMessage):
                 self.size += len(event.data.encode('utf-8'))
                 if self.size > self.limit:
@@ -220,18 +222,13 @@ def record(gw, account, session, event, delta=False, tier=None):
     failed = event['type'] in ('error', 'response.failed') or response.get('status') == 'failed'
     if failed:
         error, limited = error_info(event)
-        headers = event.get('headers')
-        retry = None
-        if isinstance(headers, dict):
-            retry = next((v for k, v in headers.items() if k.lower() == 'retry-after'), None)
-        cool = gw.limit_delay(retry, error) if limited else gw.quota_cooldown(str(error.get('code') or ''))
-        if cool:
-            gw.set_cooldown(account, cool, 'WS rate or quota limit')
+        if limited:
+            gw.note_limit(account, error, 'WS rate or quota limit', 'ws', gw.event_retry_after(event),
+                          limit_id=event.get('limit_id'))
         else:
             # A schema or protocol error must not move an otherwise healthy binding.
-            with gw.LOCK:
-                account['failures'] = account.get('failures', 0) + 1
-                gw.save_state()
+            cool = gw.quota_cooldown(str(error.get('code') or ''))
+            gw.note_failure(account, cool, 'WS quota error', move_route=False)
     else:
         gw.note_success(account, session, MODEL, 'ws_delta' if delta else 'ws_full', response, tier)
     return not failed
@@ -350,6 +347,21 @@ class Downstream:
         self.client = client
         self.ticket = None
         self.detached = None
+        self.upstream_lost = False
+
+    def upstream_events(self, upstream):
+        # Scope this to recv: a downstream write failure or Esc is NOT evidence
+        # of a lost upstream. Protocol/validation errors must also fail closed.
+        try:
+            yield from upstream.receive()
+        except Closed as exc:
+            # EOF, ordinary close without a terminal event, or service restart.
+            # Never treat policy, protocol or application close codes as loss.
+            self.upstream_lost = exc.code in (None, 1000, 1001, 1005, 1006, 1012)
+            raise
+        except (ConnectionError, TimeoutError, ssl.SSLEOFError):
+            self.upstream_lost = True
+            raise
 
     def send_json(self, message):
         text = encode(message)
@@ -423,6 +435,8 @@ def relay(client, gw, headers):
                     gw.log.info('WS timeout stage=upload bytes=%d', client.size)
                     downstream.send_json({'type': 'siwc.ws.unavailable', 'reason': 'upload_timeout'})
                 elif busy:
+                    # Expiry of the client's detach grace is not an upstream timeout.
+                    downstream.upstream_lost = time.monotonic() >= deadline
                     gw.log.info('WS timeout stage=%s', stage)
                 return
             if upstream and isinstance(upstream.sock, ssl.SSLSocket) and upstream.sock.pending():
@@ -474,7 +488,8 @@ def relay(client, gw, headers):
                                 upstream, credential = open_socket(gw, account, session)
                             except (OSError, Refused, Closed, ProtocolError) as exc:
                                 if isinstance(exc, Refused) and exc.status == 429:
-                                    gw.set_cooldown(account, gw.limit_delay(exc.retry_after), 'WS handshake limit')
+                                    gw.set_cooldown(account, gw.limit_delay(exc.retry_after), 'WS handshake limit',
+                                                    reason='rate_limit')
                                     reject(downstream, gw, account, session, {'status_code': 429}, before_response=True)
                                 elif isinstance(exc, Refused) and exc.status in (401, 403):
                                     downstream.send_json({'type': 'error', 'code': 'siwc_ws_auth',
@@ -514,7 +529,7 @@ def relay(client, gw, headers):
                             stage, upload_start = 'upload', tick
                         deadline = min(upload_start + UPLOAD_LIMIT, tick + UPLOAD_IDLE, started + MAX_AGE)
                 else:
-                    for event in upstream.receive():
+                    for event in downstream.upstream_events(upstream):
                         kind = event['type']
                         if kind in ('rate_limits.updated', 'codex.rate_limits'):
                             # Only an explicit account-wide exhausted window, not a
@@ -522,11 +537,13 @@ def relay(client, gw, headers):
                             limits = event.get('rate_limits')
                             if (kind == 'codex.rate_limits' and account['type'] == 'codex'
                                     and event.get('limit_id') in (None, 'codex') and isinstance(limits, dict)
+                                    and limits.get('limit_id') in (None, 'codex')
                                     and (limits.get('limit_reached') is True or limits.get('allowed') is False)):
-                                until = gw.window_limit_until(limits)
                                 with gw.LOCK:
-                                    if until > max(gw.now(), account.get('cooldown_until', 0)):
-                                        account['cooldown_until'] = until
+                                    stamp = gw.now()
+                                    until = gw.window_limit_until(limits, stamp + gw.QUOTA_EVERY)
+                                    if until > stamp:
+                                        gw.hold_quota(account, stamp, until, 'ws_window')
                                         gw.save_state()
                             continue
                         if not busy:
@@ -571,9 +588,13 @@ def relay(client, gw, headers):
             # An incomplete upload can no longer be submitted once its owner exits.
             safe = not ticket.submitted and stage == 'upload'
             kind = 'siwc.ws.unavailable' if safe else 'siwc.ws.unknown'
+            # Only the scoped subscriber can see this, after all missing frames.
+            # It describes a lost stream, NOT a rejection or proof of non-execution.
+            if busy and stage == 'streaming' and downstream.upstream_lost:
+                kind = UPSTREAM_INTERRUPTED
             ticket.append(kind, encode({'type': kind}))
         if busy:
-            gw.log.info('WS interrupted stage=%s', stage)
+            gw.log.info('WS interrupted stage=%s upstream_lost=%s', stage, downstream.upstream_lost)
             with gw.LOCK:
                 routes.track(session, account['id'], -1)
         if upstream:

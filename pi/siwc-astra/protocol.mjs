@@ -10,7 +10,7 @@ export const defaults = () => ({ route: 'auto', fast: false, ultra: false, verbo
     vision: 'original', tools: [], compaction: /** @type {Compaction|null} */ (null), developer: false, strict: false });
 
 const timing = new Set(['reasoning_deadline', 'current_time_reminder', 'clock_call', 'clock_call_output']);
-const passthrough = new Set([...timing, 'web_search_call', 'video_read_call', 'video_read_call_output',
+const passthrough = new Set([...timing, 'tool_search_call', 'tool_search_output', 'web_search_call', 'video_read_call', 'video_read_call_output',
     'file_search_call', 'image_generation_call', 'code_interpreter_call', 'compaction', 'configuration_update']);
 const standard = new Set(['message', 'reasoning', 'function_call', 'custom_tool_call']);
 const key = item => item?.id ? `${item.type}:${item.id}` : null;
@@ -82,22 +82,36 @@ export class Replay {
     // This is a stateless /responses input, never a previous_response_id delta.
     // A changed prefix makes the WS adapter send a new full frame. Keep all system
     // and developer constraints and the complete suffix (including config updates).
-    compact(input) {
+    /** @param {any[]} [topLevel] Restore trimmed client tools here if incremental declarations are off. */
+    compact(input,topLevel) {
         const cut=this.latest ? input.indexOf(this.latest) : -1;
         if (cut<1) return input;
-        const keep=input.slice(0,cut).filter(x=>x.role==='system' || x.role==='developer');
+        const keep=[];
+        for (const item of input.slice(0,cut)) {
+            if (item.role==='system' || item.role==='developer') keep.push(item);
+            // A client search can be the sole declaration of a newly active tool.
+            // Do not leave orphaned search results after trimming the call.
+            if (item.type==='tool_search_output' && item.execution==='client' && item.tools?.length)
+                keep.push({type:'additional_tools',role:'developer',tools:item.tools.map(({defer_loading,...t})=>t)});
+        }
         if (keep.length===cut) return input;
         const tail=input.slice(cut);
         const calls=new Set();
         for (const x of tail) {
-            if (['function_call','custom_tool_call'].includes(x.type)) calls.add(x.call_id);
-            if (['function_call_output','custom_tool_call_output'].includes(x.type) && !calls.has(x.call_id)) return input;
+            if (['function_call','custom_tool_call','tool_search_call'].includes(x.type)) calls.add(x.call_id);
+            if (['function_call_output','custom_tool_call_output','tool_search_output'].includes(x.type) && !calls.has(x.call_id)) return input;
+        }
+        if (topLevel) {
+            for (const item of keep) if (item.type==='additional_tools')
+                for (const t of item.tools) if (!topLevel.some(other=>other.name===t.name)) topLevel.push(t);
+            return [...keep.filter(x=>x.type!=='additional_tools'),...tail];
         }
         return [...keep,...tail];
     }
     /** @param {Record<string,unknown>} [renewal]
-     *  @param {{length:number,hash:string}} [source] */
-    record({id, output}, settings, native, video, renewal, source) {
+     *  @param {{length:number,hash:string}} [source]
+     *  @param {Set<string>} [serverTools] */
+    record({id, output}, settings, native, video, renewal, source, serverTools) {
         if (!id || !Array.isArray(output) || this.batches.some(b => b.id === id)) return;
         // Stateless input must include our configuration_update *before* this response,
         // not just its resulting deadline. Commit once, only after server confirmation.
@@ -109,6 +123,12 @@ export class Replay {
                 anchors.push({key:key(item), hash:fingerprint(item)});
             } else if (passthrough.has(item.type)) {
                 if (timing.has(item.type) && !native) continue;
+                if (item.type==='tool_search_call' || item.type==='tool_search_output') {
+                    if (!serverTools?.size) continue; // client search is reconstructed from the Pi tool result
+                    if (item.execution!=='server' || item.status!=='completed') return 'invalid hosted search';
+                    if (item.type==='tool_search_output' && (!Array.isArray(item.tools) ||
+                        item.tools.some(t=>t?.type!=='function' || !serverTools.has(t.name)))) return 'unexpected search result';
+                }
                 if (item.type.startsWith('video_read_') && !video) continue;
                 if (['configuration_update', 'compaction'].includes(item.type) && !settings.compaction) continue;
                 if (item.type === 'compaction' && !isCompact(item)) return 'invalid encrypted compaction';
@@ -174,7 +194,8 @@ export class Replay {
 // Never tighten an optional field, rewrite a schema, or mark a tool strict if the
 // schema is open. Unsupported strict constraints are left to the upstream validator.
 function closedSchema(schema) {
-    if (!isRecord(schema) || schema.$ref || schema.allOf || schema.oneOf || schema.anyOf) return false;
+    if (!isRecord(schema) || schema.$ref || schema.allOf || schema.oneOf || schema.anyOf ||
+        Object.hasOwn(schema,'uniqueItems')) return false;
     if (schema.type === 'object') {
         const properties = schema.properties;
         return isRecord(properties) && schema.additionalProperties === false && Array.isArray(schema.required) &&
@@ -233,8 +254,20 @@ export function transform(payload, s, replay, native, media, onMissing) {
         addTool(tools, {type:'clock'});
     }
     for (const t of s.tools) addTool(tools, t);
-    if (tools.length) result.tools = s.strict ? tools.map(t => t.type === 'function' && t.strict == null &&
-        t.parameters?.type === 'object' && closedSchema(t.parameters) ? {...t, strict:true} : t) : tools;
+    // Pi omits strict when supportsStrictMode is false. Unlike ordinary top-level
+    // tools, additional_tools can then be compiled as strict (rejecting e.g.
+    // subagent.tools.uniqueItems). Keep the actual schema and Pi validation intact.
+    const declare = (t,dynamic) => {
+        if (t.type!=='function' || t.strict!=null) return t;
+        if (s.strict && t.parameters?.type==='object' && closedSchema(t.parameters)) return {...t,strict:true};
+        return dynamic ? {...t,strict:false} : t;
+    };
+    if (tools.length) result.tools=tools.map(t=>declare(t,t.defer_loading===true));
+    input=input.map(item=>{
+        // Hosted results are upstream output and must be replayed verbatim.
+        if (item.type!=='additional_tools' && !(item.type==='tool_search_output' && item.execution==='client')) return item;
+        return Array.isArray(item.tools) ? {...item,tools:item.tools.map(t=>declare(t,true))} : item;
+    });
     result.input = input;
     return result;
 }

@@ -62,14 +62,17 @@ API 请求使用 `Authorization: Bearer <网关密钥>`。这不是 OpenAI 官�
 
 ### 查看网关和每个账号的 Token 用量
 
-管理页顶部「Token 用量与提示缓存」默认按账号列出累计用量，第一行是网关合计。可切换到近 5 小时，按总量、输入、输出、缓存等排序，也可按账号类型、请求模型、缓存命中情况、传输通道、服务档位或会话续轮分组。**各分组是同一批响应的不同视角，不要跨组相加。**
+管理页顶部「Token 用量与提示缓存」默认按账号列出累计用量，第一行是网关合计。「统计范围」还可选择近 5 小时、今天、昨天、本周、上周、本月或上月。可按总量、输入、输出、缓存等排序，也可按账号类型、请求模型、缓存命中情况、传输通道、服务档位或会话续轮分组。**各分组是同一批响应的不同视角，不要跨组相加。**
 
-- **累计**：从启用统计后的首个响应开始，重启保留，不回填历史。只将分组计数和起始时间写入数据目录的 `token_usage.json`，不记录提示词、会话标识、响应正文或凭证。删除账号后保留匿名合计，复用本地账号 ID 不继承原用量。文件读写异常会在管理页提示；启动时文件不可读则只在内存统计，不覆盖原文件。
+- **日、周、月**：按响应完成时的北京时间（UTC+8）归属，零点换日，周一开始新的一周，每月 1 日开始新的一月。各保留本期和上期，重启保留。旧版累计只在能确定全部用量都属于本期时计入该期；不能拆分的历史不作估算。页面会标注实际统计起点，未覆盖的时段不代表用量为零。
+- **累计**：从启用统计后的首个响应开始，重启保留。累计和日历统计只将分组计数和时间范围写入数据目录的 `token_usage.json`，不记录提示词、会话标识、响应正文或凭证。删除账号后保留匿名合计，复用本地账号 ID 不继承原用量。文件读写异常会在管理页提示；启动时文件不可读则只在内存统计，不覆盖原文件。
 - **近 5 小时**：本进程最近 300 个分钟桶，重启清零。同号续轮、换号后首轮按同一会话和模型的相邻完成响应判断；首次、无会话、独立压缩及历史已淘汰归入无对照。只保留有限的常见模型标识，其余归入其他模型。
 - **总 Token** = 输入 + 输出。命中缓存是输入的子集，推理是输出的子集，均不重复相加。按上游终态统计 Chat、Responses、独立压缩和 WS（含 incomplete），失败或未取得结果不计入。明细不全时优先用有效的上游总数，否则只加已知部分；无用量的响应只计次数，缺失值显示为「—」而非 0。统计不是账单，也不能反推订阅剩余额度。
 - **缓存命中率** = `Σcached_tokens / Σmeasured_input_tokens`，只用上游提供有效缓存明细的输入进行加权。例：某次输入 1000、命中 800，另一次输入 500 但无明细，命中率是 80%，未缓存输入 200，未知输入 500。按响应分类时，读取至少 1 个缓存 token 算有命中，明确为 0 算零命中，缺报单列。WS 增量节省上传，不代表只消耗新增 token。
 
-鉴权后的 `GET /admin/status` 返回 `usage_total`（累计）和 `usage_5h`。两者的 `overall.total` 为网关合计，`accounts[账号 ID]` 为单号统计，`providers`、`models`、`cache`、`channels`、`tiers` 为分类统计。各行包含已上报的 `total_tokens`、`input_tokens`、`output_tokens`、`reasoning_tokens`、`cached_tokens`、`uncached_tokens`、`unreported_input_tokens` 和 `cache_hit_percent` 等。`usage_reports / responses` 表示有用量的响应数 / 全部响应数，`cache_hits / cache_reports` 表示命中次数 / 有缓存明细的响应数。
+鉴权后的 `GET /admin/status` 返回 `usage_total`（累计）、`usage_5h`、`usage_today` / `usage_yesterday`、`usage_this_week` / `usage_last_week`、`usage_this_month` / `usage_last_month`。日历统计的 `start`（含）、`end`（不含）是自然时段边界，`since` 是实际统计起点（均为 Unix 秒，`null` 表示未覆盖）。
+
+各范围的 `overall.total` 为网关合计，`accounts[账号 ID]` 为单号统计，`providers`、`models`、`cache`、`channels`、`tiers` 为分类统计。各行包含已上报的 `total_tokens`、`input_tokens`、`output_tokens`、`reasoning_tokens`、`cached_tokens`、`uncached_tokens`、`unreported_input_tokens` 和 `cache_hit_percent` 等。`usage_reports / responses` 表示有用量的响应数 / 全部响应数，`cache_hits / cache_reports` 表示命中次数 / 有缓存明细的响应数。
 
 ### 查看上游订阅额度
 
@@ -80,7 +83,9 @@ API 请求使用 `Authorization: Bearer <网关密钥>`。这不是 OpenAI 官�
 
 ### Pi 与会话路由
 
-可选的 [Astra 扩展与验证指南](docs/astra-native.md) 包含本地续跑、实验性原生推理、媒体输入、托管工具、按通道探测和回滚说明。扩展默认不改变推理档位。要禁止 Astra 推理回退 HTTP，可用 `/astra-ws only` 或个人配置 `"ws": "only"`；[断线续收与限制](docs/websocket.md#ws-only-如何恢复)。部署前请阅读[离线审计报告](docs/astra-audit.md)。
+[Pi Computer Use](docs/computer-use.md)：在本机选择一个隔离浏览器或 Windows 窗口；支持 Pi 工具循环、原图反馈及显式 Responses `computer` 子任务。无需在网关主机开放桌面控制端口。
+
+可选的 [Astra 扩展与验证指南](docs/astra-native.md) 包含本地续跑、实验性原生推理、媒体输入、托管工具、按通道探测和回滚说明。扩展默认不改变推理档位。要禁止 Astra 推理回退 HTTP，可用 `/astra-ws only` 或个人配置 `"ws": "only"`；[断线续收与原请求重试的条件和额度影响](docs/websocket.md#ws-断线续收与原请求重试)。部署前请阅读[离线审计报告](docs/astra-audit.md)。
 
 - 三个推理端点均支持 `X-SIWC-Upstream: codex` 或 `siwc`；省略时保持原路由。指定后只在该类型内选账号，首次指定时优先复用兼容且健康的自动绑定，后续使用独立会话绑定，**不是锁定到某一个账号**。未知或重复值返回 400。该头不转发给上游。
 - 探测工具另带 `X-SIWC-Single-Attempt: 1`：只允许明确指定通道的非流式 Responses，不绑定会话，不做上游重试或换号重放。此限制不是普通 Pi 会话的重试策略。
@@ -93,6 +98,7 @@ Pi 自定义提供商的 `baseUrl` 应以 `/v1` 结尾。对支持推理的 GPT 
 - **活跃与绑定分开统计**：管理页及 `/status`、`/admin/status` 按账号显示活跃会话 `active_sessions`、绑定合计 `bound_sessions` 和推理中请求 `in_flight`。近期 5 分钟内使用或仍在推理的会话算活跃；HTTP 和每轮 WS（含增量）都会更新，空闲连接不算推理中。同一会话在同一账号上的自动与显式绑定分别保留，但统计时去重。无会话键的请求仅计入推理中。
 - 绑定和负载只保存在当前网关进程内存中，不记录会话原文。绑定空闲 24 小时过期，最多 4096 条，超限先淘汰最久未用的绑定。服务重启后重新分配。账号被删除、禁用、等待重新登录或冷却时不再路由给它。
 - HTTP 和 WS 都会参考 Codex 缓存的额度快照。跳过已用尽的窗口，只有特定模型不可用时只对该模型生效；有明确恢复时间就等到该时间，缺失时按一次探测间隔处理。已用 97% 不会主动换走仍可用的绑定。上游 429 优先参考 `Retry-After` 和错误中的恢复时间；无时间提示时，明确的用量耗尽默认冷却 10 分钟，普通限流默认 60 秒。
+- **额度提前恢复**：Codex 明确的账号用量耗尽与普通限流分开计时。后台或手动刷新额度时，只有在最后一次耗尽之后发起的 `/wham/usage` 探测明确返回 `allowed=true`、`limit_reached=false` 且未触及消费上限，才提前解除额度冷却，并记录 `quota_recovered` 事件。仅获取到账号资料、探测失败或旧结果迟到不会解锁。明确的 `Retry-After`、普通限流、鉴权和旧版未分类的冷却仍等到各自截止时间；模型限制仍单独生效。`/status` 与 `/admin/status` 的 `cooldown_until` 是实际账号级截止时间，`cooldown_reason` 为 `quota`、`rate_limit`、`auth`、`unknown` 或未冷却时的 `null`。
 - Chat 转换会透传显式提供的 `prompt_cache_key`、`prompt_cache_retention`、`prompt_cache_options`，具体支持看上游；不自动延长缓存或更改 Codex 的稳定 `session_id`。
 - HTTP 收到明确限流、额度耗尽或鉴权拒绝时仍可按原策略换号。网络异常、超时、上游 5xx 或一般参数错误不会在网关内跨账号重发；客户端可能另有重试。Responses 流式转发保留原始 SSE 字节，流中失败网关不重放，非额度错误不再迁移有会话标识的健康绑定。使用 [Pi WebSocket](docs/websocket.md#传输边界) 时，明确的首次拒绝由 Pi 自带的重试预算处理，不叠加网关重发。会话绑定与[上游提示词缓存](docs/account-automation.md#上游提示词缓存结论实测)是两件事，不能保证跨账号保留缓存或加密推理。
 

@@ -1,0 +1,7 @@
+{
+  "name": "pi-computer-use",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "dependencies": { "playwright-core": "1.66.0" }
+}

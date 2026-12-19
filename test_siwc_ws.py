@@ -69,6 +69,7 @@ class Provider:
         self.refuse = False
         self.events = {}
         self.break_after_send = False
+        self.drop_after_events = {}
         self.disconnected = threading.Event()
 
     def connect(self, base, headers):
@@ -86,6 +87,7 @@ class Provider:
         return client
 
     def respond(self, peer):
+        close_code = 1000
         try:
             for data in messages(peer):
                 self.requests.append(data)
@@ -93,11 +95,17 @@ class Provider:
                 self.wire.append((len(transport.encode(data).encode()), bool(data.get('previous_response_id'))))
                 if self.break_after_send:
                     return
-                peer.send(ws.Ping(payload=b'ok'))
+                # Closing with an unread pong can reset TCP and lose the final
+                # synthetic frame, changing which interrupted turn we test.
+                if n not in self.drop_after_events:
+                    peer.send(ws.Ping(payload=b'ok'))
                 last = None
                 for event in self.events.get(n, ()):
                     peer.send_json(event)
                     last = event['type']
+                if n in self.drop_after_events:
+                    close_code = self.drop_after_events[n]
+                    return
                 if last in transport.TERMINAL:
                     # Drain the pong and wait for gateway close, not a TCP reset.
                     continue
@@ -123,7 +131,7 @@ class Provider:
         except Exception as exc:
             self.errors.append(type(exc).__name__)
         finally:
-            peer.close()
+            peer.close(close_code)
             self.disconnected.set()
 
 
@@ -257,10 +265,17 @@ class WebSocketTests(unittest.TestCase):
         message = self.roundtrip(self.client(), body())
         self.assertTrue(message['retryable'])
         self.assertNotIn('private', str(message))
-        self.assertGreater(first['cooldown_until'], gw.now() + 7190)
+        self.assertGreater(first['cooldown_until'], gw.now() + 110)
+        self.assertLess(first['cooldown_until'], gw.now() + 121)
+        self.assertGreater(first['quota_hold']['until'], gw.now() + 7190)
+        self.assertEqual(gw.acct_summary(first)['cooldown_reason'], 'quota')
         self.assertEqual(len(self.mock.requests), 1)
         self.assertEqual(self.roundtrip(self.client(), body())['type'], 'response.completed')
-        first['cooldown_until'] = 0
+        self.probe_healthy(first)
+        self.assertNotIn('quota_hold', first)
+        self.assertEqual(gw.acct_summary(first)['cooldown_reason'], 'rate_limit')
+        self.assertFalse(gw.available(first, gw.now()))
+        first['cooldown_until'] = 0  # Retry-After elapsed.
         self.assertEqual(self.roundtrip(self.client(), body())['type'], 'response.completed')
         self.assertEqual(second['successes'], 2)
         self.assertEqual([h['chatgpt-account-id'] for _, h in self.mock.connections],
@@ -302,18 +317,40 @@ class WebSocketTests(unittest.TestCase):
         self.roundtrip(self.client(), body())
         self.assertEqual(self.mock.connections[0][1]['chatgpt-account-id'], 'fixture-2')
 
+    def probe_healthy(self, account):
+        wham = b'{"rate_limit":{"allowed":true,"limit_reached":false}}'
+        with patch.object(gw, 'now', return_value=gw.now() + 1), patch.object(
+                gw, 'http_req', side_effect=[(200, {}, wham), (200, {}, b'{}')]):
+            gw.probe_quota(account)
+
+    def test_long_ws_quota_recovers_on_probe_without_manual_toggle(self):
+        account = self.accounts[0]
+        self.mock.events[1] = [{'type': 'error', 'status_code': 429, 'error': {
+            'type': 'usage_limit_reached', 'resets_in_seconds': 262498, 'message': 'private'}}]
+        self.assertEqual(self.roundtrip(self.client(), body())['code'], 'siwc_ws_busy')
+        self.assertEqual(account['quota_hold']['source'], 'ws')
+        self.assertNotIn('private', str(account))
+        self.assertEqual(self.roundtrip(self.client(), body())['code'], 'siwc_ws_unavailable')
+        self.probe_healthy(account)
+        self.assertEqual(self.roundtrip(self.client(), body())['type'], 'response.completed')
+        self.assertEqual(len(self.mock.requests), 2)
+        self.assertEqual(account['failures'], 1)
+
     def test_rate_event_blocks_only_the_next_create_and_preserves_strict_route(self):
         until = gw.now() + 3600
         self.mock.events[1] = [{'type': 'codex.rate_limits', 'rate_limits': {'allowed': False,
                                 'primary': {'used_percent': 100, 'reset_at': until}}}]
         peer = self.client()
         self.assertEqual(self.roundtrip(peer, body())['type'], 'response.completed')
-        self.assertEqual(self.accounts[0]['cooldown_until'], until)
+        self.assertEqual(gw.effective_cooldown(self.accounts[0]), (until, 'quota'))
+        self.assertEqual(self.accounts[0]['quota_hold']['source'], 'ws_window')
         self.assertEqual(self.accounts[0].get('failures', 0), 0)
         peer.send_json(body(previous_response_id='resp_1'))
         self.assertEqual(next(messages(peer))['type'], 'siwc.ws.unavailable')
         self.assertEqual(self.roundtrip(self.client(), body())['code'], 'siwc_ws_unavailable')
         self.assertEqual(len(self.mock.requests), 1)
+        self.probe_healthy(self.accounts[0])
+        self.assertEqual(self.roundtrip(self.client(), body())['type'], 'response.completed')
 
     def test_created_or_failed_response_is_not_a_pre_generation_rejection(self):
         self.add_alternative()
@@ -332,7 +369,7 @@ class WebSocketTests(unittest.TestCase):
                  'error':{'type':'usage_limit', 'message':'private'}}
         account = self.accounts[0]
         self.assertFalse(transport.record(gw, account, None, event))
-        self.assertGreater(account['cooldown_until'], gw.now())
+        self.assertGreater(account['quota_hold']['until'], gw.now())
         self.assertNotIn('private', str(account))
         message = transport.client_error(event)
         self.assertEqual(message['code'], 'siwc_ws_busy')
@@ -470,6 +507,61 @@ class WebSocketTests(unittest.TestCase):
         self.assertEqual(len(self.mock.requests), 1)
         self.assertFalse(gw.ROUTES.in_flight)
 
+    def test_only_confirmed_upstream_stream_loss_follows_missing_frames(self):
+        c = self.client()
+        key = self.prepare(c)
+        self.mock.events[1] = [
+            {'type': 'response.created', 'response': {'id': 'r', 'status': 'in_progress'}},
+            {'type': 'response.output_text.delta', 'delta': 'part'}]
+        self.mock.drop_after_events[1] = 1000
+        c.send_json(body())
+        frames = messages(c)
+        self.assertEqual(next(frames)['type'], 'response.created')
+        self.assertEqual(next(frames)['delta'], 'part')
+        with self.assertRaises(transport.Closed):
+            next(frames)
+        self.assertEqual(next(self.resume(key, 1, 'siwc'))['type'], 'siwc.ws.unknown')
+        missing = self.resume(key, 1)
+        self.assertEqual(next(missing)['delta'], 'part')
+        self.assertEqual(next(missing), {'type': 'siwc.ws.interrupted'})
+        self.assertEqual(len(self.mock.requests), 1)
+        self.assertFalse(gw.ROUTES.in_flight)
+
+    def test_policy_close_does_not_signal_retry(self):
+        c = self.client()
+        key = self.prepare(c)
+        self.mock.events[1] = [{'type': 'response.created', 'response': {'id': 'r'}}]
+        self.mock.drop_after_events[1] = 1008
+        c.send_json(body())
+        frames = messages(c)
+        self.assertEqual(next(frames)['type'], 'response.created')
+        with self.assertRaises(transport.Closed):
+            next(frames)
+        self.assertEqual(next(self.resume(key, 1)), {'type': 'siwc.ws.unknown'})
+
+    def test_upstream_idle_timeout_is_distinct_from_cancellation(self):
+        def hold(release):
+            yield {'type': 'response.created', 'response': {'id': 'r'}}
+            release.wait(4)
+        for n, cancel in enumerate((True, False), 1):
+            release = threading.Event()
+            self.addCleanup(release.set)
+            self.mock.events[n] = hold(release)
+            c = self.client()
+            key = self.prepare(c)
+            with patch.object(gw, 'UPSTREAM_TIMEOUT', 3 if cancel else 0.2):
+                c.send_json(body())
+                frames = messages(c)
+                self.assertEqual(next(frames)['type'], 'response.created')
+                if cancel:
+                    c.close()
+                else:
+                    with self.assertRaises(transport.Closed):
+                        next(frames)
+                expected = 'siwc.ws.unknown' if cancel else 'siwc.ws.interrupted'
+                self.assertEqual(next(self.resume(key, 1)), {'type': expected})
+            release.set()
+
     def test_recovery_unknown_after_submission_or_buffer_limit(self):
         c = self.client()
         key = self.prepare(c)
@@ -527,7 +619,8 @@ if __name__ == '__main__':
         assert [w[1] for w in mock.wire] == [False, True, True, False, False, False, False]
         manual, after = mock.requests[5:]
         assert manual['context_management'] == [{'type': 'compaction', 'compact_threshold': 2048}]
-        assert not manual['tools'] and manual['max_output_tokens'] == 256
+        assert not manual['tools'] and manual['max_output_tokens'] == 16384
+        assert manual['reasoning']['effort'] == 'low' and after['reasoning']['effort'] == 'max'
         assert 'context_management' not in after and window in after['input']
         assert 'synthetic prefix' not in str(after['input'])
         assert all(req.get('service_tier') == 'priority' for req in mock.requests)
@@ -555,21 +648,52 @@ if __name__ == '__main__':
         assert 'previous_response_id' not in after and after['reasoning']['effort'] == 'max'
         assert after['service_tier'] == 'priority' and not any(t.get('name') == 'curr_time' for t in after['tools'])
 
-    with fixture() as (port, mock, _):
-        # Cut the first reply after response.created. Resume and finish the read
-        # call once; later lose a delta reference and recover via a full WS create.
+    def disconnect_after_created(provider, *numbers):
         deliver = transport.Downstream.send_json
         def lose_tcp(self, event):
             deliver(self, event)
-            if event['type'] == 'response.created' and len(mock.requests) == 1:
+            if event['type'] == 'response.created' and len(provider.requests) in numbers:
                 self.client.sock.shutdown(socket.SHUT_RDWR)
+        return patch.object(transport.Downstream, 'send_json', lose_tcp)
+
+    with fixture() as (port, mock, _):
+        # Cut the first reply after response.created. Resume and finish the read
+        # call once; later lose a delta reference and recover via a full WS create.
         mock.events[3] = [{'type': 'error', 'code': 'previous_response_not_found'}]
-        with patch.object(transport.Downstream, 'send_json', lose_tcp):
+        with disconnect_after_created(mock, 1):
             subprocess.run(['node', 'pi/test/rpc-smoke.mjs'], check=True, timeout=35,
                            env={**os.environ, 'SIWC_WS_TEST_PORT': str(port), 'SIWC_WS_TEST_ONLY': '1'})
         assert not mock.errors and [delta for _, delta in mock.wire] == [False, False, True, False, True]
         assert mock.requests[1]['input'][-1]['type'] == 'function_call_output'
         assert mock.requests[3]['input'][-1] == mock.requests[2]['input'][-1]
+
+    with fixture() as (port, mock, _):
+        # First lose the downstream in "on" mode. Then lose both connections:
+        # "partial reply" arrives only in the recovered tail before the marker.
+        for n in (2, 4, 5, 6, 7):
+            mock.events[n] = [{'type': 'response.created', 'response': {'id': f'resp_{n}', 'status': 'in_progress'}}]
+            mock.drop_after_events[n] = 1000
+        mock.events[2].extend([
+            {'type': 'response.output_item.added', 'output_index': 0, 'item': {
+                'type': 'message', 'id': 'msg_2', 'role': 'assistant', 'status': 'in_progress', 'content': []}},
+            {'type': 'response.content_part.added', 'output_index': 0, 'content_index': 0,
+                'part': {'type': 'output_text', 'text': '', 'annotations': []}},
+            {'type': 'response.output_text.delta', 'output_index': 0, 'content_index': 0, 'delta': 'partial reply'}])
+        mock.events[6].append({'type': 'response.output_item.added', 'output_index': 0, 'item': {
+            'type': 'function_call', 'id': 'fc_6', 'name': 'read', 'call_id': 'call_6', 'arguments': ''}})
+        with disconnect_after_created(mock, 1, 2):
+            subprocess.run(['node', 'pi/test/rpc-smoke.mjs'], check=True, timeout=35,
+                           env={**os.environ, 'SIWC_WS_TEST_PORT': str(port), 'SIWC_WS_TEST_INTERRUPT': '1'})
+        assert not mock.errors and len(mock.requests) == 8
+        assert 'explicit follow-up' in str(mock.requests[-1]['input'][-1])
+        # Compare complete upstream frames, not just the final text. Neither a
+        # synthetic prompt nor the interrupted assistant output may be appended.
+        assert mock.requests[2] == mock.requests[1]
+        assert mock.requests[4] == mock.requests[3]
+        items = mock.requests[2]['input']
+        assert items[-1]['type'] == 'function_call_output'
+        assert len([i for i in items if i.get('type') == 'function_call_output']) == 1
+        assert 'partial reply' not in str(mock.requests[2:])
 
     with fixture(codex_count=8) as (port, mock, accounts):
         # A tool result delta is rejected three times; only Pi may retry. Then

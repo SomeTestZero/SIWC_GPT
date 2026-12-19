@@ -6,27 +6,41 @@
 
 ## 安装和回滚
 
-将仓库中的整个 `pi/siwc-astra/` 复制到 `~/.pi/agent/extensions/siwc-astra/`，包括 `index.ts`、`protocol.mjs`、`media.mjs`、`transport.mjs`、`native.mjs`。不要把测试目录复制进去。若已有旧版，先移出自动发现目录备份。用 `/reload` 或重启再执行 `/capabilities local`。已有全局安装时不要再用 `-e` 重复加载。
+将仓库中的整个 `pi/siwc-astra/` 复制到 `~/.pi/agent/extensions/siwc-astra/`，包括 `index.ts`、`protocol.mjs`、`media.mjs`、`transport.mjs`、`native.mjs`、`tools.mjs`、`patch.mjs`。不要把测试目录复制进去。若已有旧版，先移出自动发现目录备份。用 `/reload` 或重启再执行 `/capabilities local`。已有全局安装时不要再用 `-e` 重复加载。
 
-`/astra-reset` 恢复本人的扩展默认值。除明确保存的 Fast 偏好外，会话内的修改与原生回放状态只在当前进程内保存，切模型、切分支、换会话或重载都会复位。卸载时把扩展目录整个移出 `extensions/` 后 `/reload`。网关是独立部署的；撤回时恢复上一版脚本和环境变量并重启服务。代码不会自动发布，不需要迁移账号库。
+`/astra-reset` 恢复本人的扩展默认值。除下方六项个人默认值外，会话内的修改与原生回放状态只在当前进程内保存，切模型、切分支、换会话或重载都会复位。卸载时把扩展目录整个移出 `extensions/` 后 `/reload`。网关是独立部署的；撤回时恢复上一版脚本和环境变量并重启服务。代码不会自动发布，不需要迁移账号库。
 
 ## 个人默认值
 
-Astra 默认使用 `/vision original`；可用 `/vision auto` 暂时恢复提供商默认值。为避免 Pi 在入库前缩图，请在用户 `~/.pi/agent/settings.json` 中**合并** `"images": {"autoResize": false}`，随后 `/reload`。这项 Pi 设置对所有模型生效，不会恢复已缩小的历史图片。大图可能提高费用或触发 413。
+Astra 默认使用 `/vision original`；可用 `/vision auto` 暂时恢复提供商默认值。为避免 Pi 在入库前缩图，请在用户 `~/.pi/agent/settings.json` 中**合并** `"images": {"autoResize": false}`，随后 `/reload`。这项 Pi 设置对所有模型生效，不会恢复已缩小的历史图片。大图可能提高费用或触发 413。浏览器、Windows 窗口与原生动作协议见 [Computer Use](computer-use.md)。
 
-要让 Astra 默认尝试 WS、关闭 Fast，并按配置窗口的 90% 请求原生压缩，在 Pi 的用户目录创建或合并 `~/.pi/agent/siwc-astra.json`（指定 `--agent-dir` 时放在该目录），然后 `/reload`：
+只读取用户目录 `~/.pi/agent/siwc-astra.json`（指定 `--agent-dir` 时放在该目录），不读取项目设置。下面是启用 WS Only、原生压缩和三项原生工具的例子。手动合并后执行 `/reload`；不需要修改 `models.json`。
 
 ```json
-{ "ws": true, "fast": false, "compact": "codex" }
+{
+  "ws": "only",
+  "fast": false,
+  "compact": "codex",
+  "toolSearch": "client",
+  "additionalTools": true,
+  "grammar": true
+}
 ```
 
-若不允许推理回退到 HTTP，将上例的 `"ws": true` 改为 `"ws": "only"` 并 `/reload`，或在当前会话执行 `/astra-ws only`。用 `/astra-ws status` 确认显示 **WS Only**。旧版扩展不认识该字符串，务必先更新扩展；完整的断线续收还需要升级网关。见 [WS Only 如何恢复](websocket.md#ws-only-如何恢复)。
+这六项独立保存，缺省关闭。**以下设置命令直接生效并写回个人文件**，每次只合并指定字段，保留其他键。文件损坏或不可写时只修改当前会话并提示未保存。状态查询、无效参数、`/astra-compact now`（单次压缩）、路由和计时任务不写入该文件。`/astra-reset` 恢复已保存的偏好，不是恢复出厂设置；其他已运行的 Pi 进程需 `/reload`。
 
-三项独立生效。`ws` 为布尔值 `true` 时优先 WS、允许安全回退，`"only"` 时禁止回退；`fast` 只接受布尔值 `true` 开启；`compact` 可设为 `"codex"`（窗口 90%）或 `"auto"`（省略阈值），其他值或省略均关闭。未配置时仍用 HTTP/SSE、不请求 Fast 或原生压缩。只读写用户目录的偏好文件，不读取项目设置。`/capabilities local` 显示 `WS? · Fast?` 表示已预置；首次用户请求前才检查 WS 能力，网关不支持时 `only` 停止请求，`on` 保留 SSE。Fast 可能额外消耗额度，实际档位以上游返回为准。`/astra-ws off` 仍只临时关闭 WS。
+| 偏好 | 设置命令 | 保存值和行为 |
+|---|---|---|
+| `ws` | `/astra-ws only`、`on`、`off` | `"only"` 禁止推理回退 HTTP；`true` 优先 WS；`false` 使用 SSE。保存的是所选策略，不是瞬时连接状态。见 [WS 续收与原请求重试](websocket.md#ws-断线续收与原请求重试)。 |
+| `fast` | `/fast on`、`/fast off` | 布尔值；优先档可能消耗更多额度。 |
+| `compact` | `/astra-compact codex`、`auto`、`off` 或整数 | 字符串，分别为窗口 90%、上游决定、关闭或固定阈值（如 `"200000"`）。超出本机模型窗口则不启用。 |
+| `toolSearch` | `/astra-tools search client`、`/astra-tools search off`、`/astra-tools server read` | `"client"`、`"off"` 或 `"server read"` 等带明确函数名单的模式。本机工具权限不足时不扩大权限、不覆盖偏好。 |
+| `additionalTools` | `/astra-tools additional on`、`off` | 布尔值。开启时把新注册工具的定义追加到当前轮次；关闭时常规工具清单整体更新，搜索仍可独立工作。 |
+| `grammar` | `/astra-tools grammar on`、`off` | 布尔值。开启 Pi 工具的语法约束及有权限时的 `astra_patch`。 |
 
-`/fast off` 和 `/fast on` 立即生效并仅保存 `fast` 字段。`/fast status` 查看当前值和默认值。文件格式错误或不可写时只切换当前会话并提示未保存。保存成功后，切换分支、`/astra-reset`、重载、新会话和重启都沿用已保存的值。其他已运行的 Pi 进程需 `/reload`。
+用 `/capabilities local`、`/astra-tools status`、`/astra-ws status`、`/fast status`、`/astra-compact status` 查看。启动时不联网；首次任务前检查 WS。
 
-使用 `pi-yyp-config` 3.1.1 时，在主力机用 `pi-sync publish` 发布，其他已初始化的电脑执行 `pi update --extensions`，核对快照编号后重启或 `/reload`。同步按白名单传递 `ws`、`fast`、`compact`，不是整份文件。关闭 Astra 同步或设置单机覆盖的电脑例外。命令不会自动推送；消费机本地更改可能在下次同步时被覆盖。同步 `"only"` 请用 3.1.2 或更新版本，消费机更新后先重启或 `/reload`，再核对实际状态。
+`pi-yyp-config` 3.1.3 按白名单传递这六项，不镜像整个文件。不自动推送：主力机执行 `pi-sync publish`，消费机执行 `pi update --extensions`，核对快照编号后重启 Pi。单机覆盖和停用同步仍优先；消费机本地修改可能被下次更新覆盖。
 
 ## 不依赖新网关的本地功能
 
@@ -40,7 +54,7 @@ Astra 默认使用 `/vision original`；可用 `/vision auto` 暂时恢复提供
 /ultra off
 ```
 
-- `/goal 文本` 直接启动目标。`/persistent agent [1-5]`（或 `on`）只预置**下一个**任务；默认最多 3 次额外续跑。没有预置时 `/goal` 使用本地模式。一次性的 Goal/Ultra 行为提示追加到当前任务尾部，不再重写最早的系统提示，以减少缓存前缀变化。模型判断仍有可执行的下一步时，末行用 `[[ASTRA:CONTINUE]]` 请求续跑。完成、阻塞、无进展、重复步骤、中止、出错或已有排队输入时不会追加。经过 20 分钟或累计输出达到 80,000 token 后不再注入续跑。这些边界只控制扩展追加的请求，不取消普通工具循环，不是整次运行的计费硬上限。
+- `/goal 文本` 直接启动目标。`/persistent agent [1-5]`（或 `on`）只预置**下一个**任务；默认最多 3 次额外续跑。没有预置时 `/goal` 使用本地模式。一次性的 Goal/Ultra 行为提示追加到当前任务尾部，不再重写最早的系统提示，以减少缓存前缀变化。模型判断仍有可执行的下一步时，末行用 `[[ASTRA:CONTINUE]]` 请求续跑。完成、阻塞、无进展、重复步骤、中止、出错或已有排队输入时不按此标记追加。WS 原请求重试不注入续跑提示，与本地目标续跑分开。经过 20 分钟或累计输出达到 80,000 token 后不再注入续跑。这些边界只控制扩展追加的请求，不取消普通工具循环，不是整次运行的计费硬上限。
 - `off` 关闭预置或不再续跑，`stop` 同时尝试中止当前持续任务；普通任务用 Esc。没有系统后台服务、定时唤醒或重启自动恢复。
 - `/ultra on` 要求已有活动的 `subagent` 工具。它向模型提供本地委派策略（最多两个非递归工作者的指导，非运行时硬限制），由主模型按任务决定是否使用。不是 Codex 私有 Ultra 编排，不发送 `effort: ultra`，也不改变 Pi 权限。子代理有独立用量。
 
@@ -56,11 +70,12 @@ Astra 默认使用 `/vision original`；可用 `/vision auto` 暂时恢复提供
 ```
 
 - `/astra-compact now` 空闲时立即请求一次原生内联压缩，消耗模型额度。只对本轮使用低阈值（通常 2048 tokens），不改变常规模式。如果已设置更低的固定阈值，则沿用较低值。无需再发送问题。先关闭托管工具（`/native-tools off`），保持 `retry.provider.maxRetries` 为默认的 0。它不会消耗预置的 `/persistent` 任务。
-- 这次请求会在 Pi 历史中追加一条隐藏的维护消息和模型的简短回复，禁用工具，最多输出 256 tokens。**回复 `OK` 不等于压缩成功**；只有扩展提示「已确认本次原生加密压缩」才表示收到了可回放的结果。上游未触发、请求中断或结果无效时不会改用文本摘要。自动压缩关闭时也可执行 `now`；之后只回放已确认的结果，不会持续请求压缩。再次执行 `/astra-compact off` 可清空回放。
+- 这次请求会在 Pi 历史中追加一条隐藏的维护消息和模型的简短回复，禁用工具。仅这轮请求 `reasoning.effort=low`，输出上限为 16,384 tokens（含推理，若模型或 Pi 给出更低上限则沿用），不改变后续任务的思考档位。**回复 `OK` 不等于压缩成功**；只有扩展提示「已确认本次原生加密压缩」才表示收到了可回放的结果。上游未触发、请求中断或结果无效时不会改用文本摘要。自动压缩关闭时也可执行 `now`；之后只回放已确认的结果，不会持续请求压缩。再次执行 `/astra-compact off` 可清空回放。
+- 若看到 `Response was truncated before completion` 和 `max_output_tokens`，表示整轮输出预算耗尽，即使已显示 `OK` 也不能回放这次结果。`Auto-compaction cancelled` 是扩展拦住了 Pi 的本地摘要恢复，不是再次请求原生压缩。`organization_mismatch` / `prefix_mismatch` 则是上游移除了组织或输入前缀不匹配的历史推理项，和输出截断分开判断。
 - `/astra-compact codex` 取 Pi 当前模型的配置窗口 `contextWindow` 的 90%，向下取整。872,000 对应 784,800 tokens；272,000 对应 244,800。它只设压缩阈值，不选路由，不改变 Pi 窗口或本地摘要设置。
 - `/astra-compact auto` 仅发送 `context_management: [{"type":"compaction"}]`，不传 `compact_threshold`。上游是否触发、何时触发取决于通道，不保证按任务动态调整，也不自动回退到固定值。此前真实测试使用显式阈值 2048，不能证明省略阈值时的行为。
 - `/astra-compact 200000` 显式指定固定阈值，须为至少 1024 且低于配置窗口的整数。极低阈值只用于测试，可能导致每轮压缩并增加开销。
-- `/astra-compact status` 显示模式、已确认的加密压缩次数、最近一次确认压缩的请求输入量（上游 `usage.input_tokens`，不是触发阈值或节省量）和最近请求省去的历史项数。更换模式或阈值会清空内存回放和计数。`/astra-compact off` 临时关闭，下次请求使用 Pi 的完整当前历史；重置或重载时恢复个人默认值。
+- `/astra-compact status` 显示模式、已确认的加密压缩次数、最近一次确认压缩的请求输入量（上游 `usage.input_tokens`，不是触发阈值或节省量）和最近请求省去的历史项数。更换模式或阈值会清空内存回放和计数。`/astra-compact off` 关闭并保存，下次请求使用 Pi 的完整当前历史；可用 `/astra-compact codex` 重新开启。
 - 使用 [Responses 原生内联压缩](https://developers.openai.com/api/docs/guides/compaction)，不是单独的 /responses/compact 端点。只有完整响应中的加密 compaction 项才能触发。Pi 对原始输入前缀与助手锚点做校验，之后仅精简发给上游的请求，保留指令、最新压缩项、配置更新和完整后缀。若切断工具调用与结果配对，或属于媒体、托管工具、托管原生计时请求，则不做前缀裁剪。不删除或替换 Pi 的原始消息。手动压缩当轮的用量仍反映压缩前的输入，下一次普通请求才使用新窗口。
 - 系统摘要、切换分支、路由或模型、重载及单次计时任务结束会清除相应的回放。原生压缩不能替代 Pi 的本地压缩或持久备份；跨身份不能保证密文仍可用。保留大量原始用户消息时，上传体积下降不代表计费 token 也下降。
 
@@ -79,7 +94,7 @@ Astra 默认使用 `/vision original`；可用 `/vision auto` 暂时恢复提供
 
 ## 原生请求开关
 
-建议先用新会话，一次只启用一项。除 `/persistent`、媒体外，选择在当前会话中持续，直到复位。实验性选项可能导致上游报错、消耗更多额度或把更多内容发给上游；不支持时先 `/astra-reset`。扩展不在请求出错后自动改成另一种协议重发。
+建议先用新会话，一次只启用一项。上面六项设置会保存，其他选项按命令说明在当前任务或会话生效。实验性选项可能导致上游报错、消耗更多额度或把更多内容发给上游；不支持时先 `/astra-reset`。扩展不在请求出错后自动改成另一种协议重发。
 
 | 命令 | 行为 |
 |---|---|
@@ -95,10 +110,38 @@ Astra 默认使用 `/vision original`；可用 `/vision auto` 暂时恢复提供
 | `/vision original\|high\|low\|auto` | 默认 `original`，修改用户附件及函数结果的 `input_image.detail`，不能恢复已被 Pi 缩小的图。 |
 | `/astra-schema strict\|developer\|both\|off` | 仅对原本没有 strict 设置、字段全部必填且封闭的简单函数 schema 标记 strict；不擅自修改字段。developer 将 system 消息改为 developer。 |
 | `/astra-compact now`、`/astra-compact codex`、`/astra-compact auto`、`/astra-compact 200000`、`/astra-compact status`、`/astra-compact off` | 设置或查看内联原生压缩，细节见上文。Pi 的 `/compact` 仍是独立摘要。 |
+| `/astra-tools on`、`/astra-tools server read`、`/astra-tools status`、`/astra-tools off` | [原生工具搜索、动态追加和 Lark 补丁](#原生工具搜索和补丁)，默认关闭。与 `/native-tools` 分开。 |
 | `/native-tools web image code files:vs_…` | 可选一个或多个，替换当前托管工具集：Web 搜索、PNG 图片生成、代码解释器、已有向量库检索。`/native-tools off` 清除。这是上游执行，不是本地工具审批。 |
 | `/astra-save-image 输出.png` | 仅在明确调用时把最近捕获的 PNG 写入新文件；绝不覆盖。关闭托管工具或复位前保存。 |
 
 `原生 API?` 表示未确认。只有观察到 `response.output` 中带有效截止值的 `reasoning_deadline` 才显示确认后的时限。多轮任务中找不到相同的消息/工具锚点、没有观察到截止时间却要求继续调用工具等情况会中止原生续跑并提示。回放只保存按白名单筛选的补充项（总计不超过 16 MiB、256 批），依附于原有消息 ID 和内容摘要；普通文本、工具执行与推理项仍由 Pi 负责。不同会话不复用原生状态。Pi 自身压缩后清除旧计时状态，普通原生任务保留本地总预算，并在下一轮重新确认服务端窗口。只有收到明确的请求前限额及可用的重置时间才能安排长等待；网关未必透传。
+
+### 原生工具搜索和补丁
+
+`/astra-tools on` 一次开启客户端搜索、动态追加和语法约束，`/astra-tools off` 一次关闭三项。`/astra-tools client` 只改搜索模式，不会重新开启已关闭的其他两项。分项命令见[个人默认值](#个人默认值)。切换模式会清空当前传输的增量基线和扩展的压缩回放，第一次重新发送全量历史；不删除 Pi 会话，不撤销文件编辑，不自动新增 MCP 服务器。
+
+- **客户端搜索（推荐）**：上游请求 `tool_search`（`execution:client`）。收到完整的 `tool_search_call` 后，通过 Pi 自带 `tool_search` 检索本机尚未激活的 `codemode` / `deferred` 工具。只把本次匹配、实际激活并由 Pi 声明的定义放入配对的 `tool_search_output`。不会扫描私有凭证、发送整个 MCP 目录或启用未授权的普通工具。允许每轮一次独立搜索、每次最多 8 项，每次启用最多 256 个搜索记录。Pi 必须加载并允许内置 `tool_search`；没有可搜索的工具时可返回空列表。
+- **服务端搜索（可选）**：`/astra-tools server read grep` 显式选择当前可用的 `direct` 函数（1–32 个，按实际工具列表填写）。它们的定义会发送给上游，标记 `defer_loading:true`；搜索由上游完成，实际函数调用仍走 Pi。它不是向上游开放本机 MCP 服务器。未选中的普通工具仍可用。
+- **动态追加**：复用 Pi 的工具历史，开启会话中途 developer 消息和 `additional_tools`。动态函数声明要明确发送 `strict:false`（已有严格设置除外），不能只靠 `supportsStrictMode:false`：Pi 会省略该字段，上游可能按严格模式编译并拒绝 `subagent.tools` 的 `uniqueItems`。保留本地参数校验。WS 的 `siwc_ws_rejected` 是通用错误，不能单凭此码判断原因。搜索加载的工具不会重复声明，其他新增工具留在对应轮次。可与 WS Only 和 SSE 配合；WS 增量并非缓存命中保证。启用时暂停 Pi 的缓存预热，避免它使用不同的工具声明。
+- **语法约束**：为支持语法的 Pi 工具启用 Responses `custom` 格式（包括已启用的 `codemode`）。如允许 `edit` 和 `astra_patch`，同时注册自定义 Lark 工具 `astra_patch`，**不是**订阅入口拒绝的内置 `apply_patch`。可要求模型「用 astra_patch 将现有文件中的两处定义一起替换」。一次只改一个已有普通文件，最多 64 个不重叠替换、256 KiB，使用工作目录下的相对路径；不支持创建、删除、重命名、链接、`.git` 或 `.pi`。不直接写盘，解析后一次调用 `ctx.executeTool('edit', ...)`，沿用 Pi 的校验、权限钩子和文件队列；没有绕过权限的备用写入路径。路径检查不是系统级沙箱。示例工具输入：
+
+```diff
+*** Begin Patch
+*** Update File: src/example.js
+@@
+-const limit = 1;
++const limit = 2;
+*** End Patch
+```
+
+离线验证（Node 24、Pi 1.10，`PI_TEST_CLI` 为 Pi 安装目录下 `dist/bundle/cli.js` 的绝对路径）：
+
+```sh
+node --experimental-strip-types --test pi/test/tools.test.mjs
+node pi/test/tools-rpc.mjs
+```
+
+第二条使用真实 Pi、临时配置和本机模拟上游，验证 SSE、WS 增量、客户端搜索与服务端回放、晚注册工具、补丁及权限拒绝。不需要线上凭证，不代表每个订阅账号均已开通这些协议。
 
 ### 一次性媒体
 

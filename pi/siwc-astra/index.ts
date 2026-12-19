@@ -4,7 +4,8 @@ import {join} from 'node:path';
 import type {ExtensionAPI, ExtensionCommandContext, ExtensionContext} from '@earendil-works/pi-coding-agent';
 import {API, MODEL, PROVIDER, CLIENT_CLOCK, Capture, Replay, catalogSummary, clientRequest, defaults, inputPrefix, isClientClock, isCompact, target, transform} from './protocol.mjs';
 import {attachment, mediaUsage, parseMedia, saveImage} from './media.mjs';
-import {Transport, wsOnlyError} from './transport.mjs';
+import {Transport, UPSTREAM_INTERRUPTED, wsOnlyError} from './transport.mjs';
+import {AstraTools, toolChange, toolModel, validSearch} from './tools.mjs';
 import {CHECKPOINT, NativeTask, RESUME, checkpoint, localTime, scope} from './native.mjs';
 
 const MARK = '[[ASTRA:CONTINUE]]';
@@ -12,14 +13,19 @@ const MAX_REVIEW_MS = 20 * 60 * 1000;
 const MAX_OUTPUT = 80000;
 const STATUS = 'siwc-astra';
 const COMPACT_TURN = 'siwc-astra.compact-now';
+const COMPACT_OUTPUT_LIMIT = 16384;
 const normal = 'off';
 type Mode = 'agent' | 'native' | 'client' | 'off';
 type Run = {mode: Mode, remaining:number, started:number, tokens:number, deadline?:number, effortWarned?:boolean,
     last:string, seen:Set<string>, failed:boolean, userSeen:boolean, retryableLimit?:boolean,
+    wsFailure?:{key:string,entry?:string}, wsRetryKey?:string, wsRetried?:boolean,
     native?:NativeTask, origin?:string, user?:string, finished?:boolean, unsupportedClock?:boolean,
-    compactNow?:{settings:Settings, sent:boolean, confirmed:boolean}};
+    compactNow?:{settings:Settings, sent:boolean, confirmed:boolean, failure?:string}};
 type Settings = Omit<ReturnType<typeof defaults>, 'tools'> & {tools:Record<string,unknown>[]};
 type Media = Awaited<ReturnType<typeof attachment>>;
+
+type Preferences={ws:boolean|'only',fast:boolean,compact:string,toolSearch:string,additionalTools:boolean,grammar:boolean};
+const basePreferences=():Preferences=>({ws:false,fast:false,compact:'off',toolSearch:'off',additionalTools:false,grammar:false});
 
 async function readPreferences(path:string):Promise<Record<string,unknown>> {
     let raw:string;
@@ -34,18 +40,18 @@ async function readPreferences(path:string):Promise<Record<string,unknown>> {
     return data;
 }
 
-async function saveFast(path:string, fast:boolean) {
-    // Re-read the user's file so a command never persists temporary WS/compact
-    // overrides or drops preferences changed by pi-sync since session start.
+async function savePreferences(path:string, patch:Partial<Preferences>) {
+    // Merge only the fields owned by this command. Do not serialize transient
+    // runtime state, or drop fields changed by pi-sync since session start.
     const file=await lstat(path).catch((err:NodeJS.ErrnoException)=>{
         if (err.code!=='ENOENT') throw err;
     });
     if (file && !file.isFile()) throw Error('Expected a regular file');
     const data=await readPreferences(path);
-    if (data.fast===fast) return;
+    if (Object.entries(patch).every(([key,value])=>data[key]===value)) return;
     const tmp=path+'.'+randomUUID()+'.tmp';
     try {
-        await writeFile(tmp,JSON.stringify({...data,fast},null,2)+'\n',{flag:'wx',mode:0o600});
+        await writeFile(tmp,JSON.stringify({...data,...patch},null,2)+'\n',{flag:'wx',mode:0o600});
         await rename(tmp,path);
     } finally {
         await unlink(tmp).catch(()=>{});
@@ -79,7 +85,8 @@ function instructions(ultra: boolean, mode: Mode) {
 }
 
 export default function astra(pi: ExtensionAPI) {
-    let preferences:{ws:boolean|'only',fast:boolean,compact:string} = {ws:false, fast:false, compact:'off'};
+    let preferences=basePreferences();
+    let writes=Promise.resolve();
     let preferencesPath:string|undefined;
     let s: Settings = defaults();
     let armed:Mode = normal, limit = 3, run:Run|undefined;
@@ -91,15 +98,36 @@ export default function astra(pi: ExtensionAPI) {
     let expiry:ReturnType<typeof setTimeout>|undefined;
     let image:string|undefined, epoch=0, routeBase='', returnedTier='';
     const replay = new Replay();
+    const kit=new AstraTools(pi,()=>run && capture?.complete);
+    let adapterInstalled=false;
     let transport:Transport|undefined, wire='', wsGeneration=0, wsPending=false, wsOnly=false;
     function stopSocket() {
         wsGeneration++; wsPending=false;wsOnly=false;wire='';
-        if (!transport) return;
-        transport.dispose();transport=undefined;
-        pi.unregisterProvider(PROVIDER);
+        transport?.dispose();transport=undefined;
+        if (adapterInstalled) pi.unregisterProvider(PROVIDER);
+        adapterInstalled=false;
     }
     function note(ctx:ExtensionContext, text:string, type:'warning'|'info'|'error'='info') {
         if (ctx.hasUI) ctx.ui.notify(text,type);
+    }
+    async function persist(ctx:ExtensionContext,patch:Partial<Preferences>,label='') {
+        const path=preferencesPath,n=epoch;
+        const write=writes.then(async()=>{
+            if (!path) throw Error('Agent directory unavailable');
+            await savePreferences(path,patch);
+            if (path===preferencesPath) Object.assign(preferences,patch);
+        });
+        writes=write.catch(()=>{});
+        try {await write;}
+        catch {
+            if (n===epoch) note(ctx,(label || '本次设置已调整')+'，但未保存；请检查 siwc-astra.json 格式和写入权限。','warning');
+            return;
+        }
+        if (label && n===epoch) note(ctx,label+'，已保存为默认值。',patch.fast?'warning':'info');
+    }
+    function applyTools(options:Pick<Preferences,'toolSearch'|'additionalTools'|'grammar'>) {
+        const [mode,...names]=options.toolSearch.split(' ');
+        kit.configure(mode,names,options.additionalTools,options.grammar);
     }
     function parseCompaction(arg:string, max:number):Settings['compaction']|undefined {
         if (arg==='off') return null;
@@ -117,8 +145,10 @@ export default function astra(pi: ExtensionAPI) {
     }
     function finishCompactNow(ctx:ExtensionContext) {
         if (!run?.compactNow) return;
-        if (!run.compactNow.confirmed)
-            note(ctx,'本次未确认原生压缩：未收到可安全回放的加密压缩项或请求已中止。没有改用 Pi 摘要。','warning');
+        if (!run.compactNow.confirmed) {
+            const reason=run.compactNow.failure ?? '未收到完整响应或请求已中止';
+            note(ctx,`本次未确认原生压缩：${reason}。没有改用 Pi 摘要。`,'warning');
+        }
         run.compactNow=undefined;
     }
     async function compactNow(ctx:ExtensionCommandContext) {
@@ -160,7 +190,8 @@ export default function astra(pi: ExtensionAPI) {
             mode==='agent' && `续跑≤${run?.remaining ?? limit}`, mode==='native' && (run?.native?.label() ?? `原生 API? · 续期≤${extra}${hybrid?' · 混合':''}`),
             mode==='client' && (run?.deadline ? `Pi 时限 ${new Date(run.deadline).toISOString().slice(11,19)} UTC` : `Pi 时限 ${clientMinutes}min`),
             s.verbosity!=='auto' && `回答:${s.verbosity}`, s.vision!=='auto' && `图:${s.vision}`,
-            s.developer && 'developer', s.strict && 'strict',
+            s.developer && 'developer', s.strict && 'strict', kit.enabled &&
+                [kit.mode!=='off' && '搜索:'+kit.mode,kit.additionalTools && '动态工具',kit.grammar && 'Lark'].filter(Boolean).join(' · '),
             view==='details' && s.compaction && `原生压缩:${compactLabel()} · 已确认${compactCount}`,
             ...s.tools.map(t=>t.type)].filter(Boolean).join(' · ');
     }
@@ -225,7 +256,7 @@ export default function astra(pi: ExtensionAPI) {
         try {pi.sendUserMessage(prompt);} catch (e) {discardPending();throw e;}
     }
     function reset(ctx:ExtensionContext, shutdown=false) {
-        stopSocket();clearClock();resetCompaction();
+        stopSocket();clearClock();resetCompaction();kit.disable();
         run?.native?.controller.abort();
         epoch++; s = defaults(); run=undefined; armed=normal; limit=3; routeBase=''; returnedTier='';
         if (!shutdown && target(ctx.model)) {
@@ -235,22 +266,32 @@ export default function astra(pi: ExtensionAPI) {
             const compact=parseCompaction(preferences.compact,ctx.model!.contextWindow);
             if (compact===undefined) note(ctx,'无法按配置窗口设置压缩阈值，原生压缩关闭。','warning');
             else s.compaction=compact;
+            try {applyTools(preferences);}
+            catch {
+                // A restricted CLI/subagent may not have the search tool or the
+                // named server functions. Never expand its allowlist or rewrite defaults.
+                try {applyTools({...preferences,toolSearch:'off'});} catch {kit.disable();}
+                note(ctx,'当前工具权限或注册状态不满足 Astra 偏好，未启用冲突项；请检查 /astra-tools status。','warning');
+            }
         }
         capture=undefined; discardPending(); media=undefined; image=undefined; paint(ctx);
     }
     const resetContext = (_e:unknown,ctx:ExtensionContext) => reset(ctx);
     pi.on('session_start',async (_e,ctx)=>{
         // Only the user's agent directory can opt in, never a project's settings.
-        preferences={ws:false,fast:false,compact:'off'};
+        await writes;
+        preferences=basePreferences();
         preferencesPath=undefined;
         try {
             const {getAgentDir}=await import('@earendil-works/pi-coding-agent');
             preferencesPath=join(getAgentDir(),'siwc-astra.json');
             const config=await readPreferences(preferencesPath);
             preferences={ws:config.ws==='only'?'only':config.ws===true, fast:config.fast===true,
-                compact:config.compact==='codex' || config.compact==='auto' ? config.compact : 'off'};
+                compact:typeof config.compact==='string'?config.compact:'off',
+                toolSearch:typeof config.toolSearch==='string' && validSearch(config.toolSearch)?config.toolSearch:'off',
+                additionalTools:config.additionalTools===true,grammar:config.grammar===true};
         } catch {
-            note(ctx,'无法读取 siwc-astra.json，默认关闭 WebSocket、Fast 和原生压缩。','warning');
+            note(ctx,'无法读取 siwc-astra.json，使用安全默认值，不自动改写该文件。','warning');
         }
         reset(ctx);
         const saved=target(ctx.model) && checkpoint(ctx);
@@ -266,7 +307,7 @@ export default function astra(pi: ExtensionAPI) {
         if (run?.compactNow || (e.reason==='threshold' && awaitingManualReplay && replay.latest)) return {cancel:true};
     });
     pi.on('session_compact', (_e,ctx)=>{
-        transport?.release();replay.clear();capture=undefined;lastSaved=0;
+        transport?.release();replay.clear();kit.clear();capture=undefined;lastSaved=0;
         if (run?.native) {
             if (media || s.tools.length) return replayFailure(ctx,'本地压缩后无法确认媒体或托管工具的状态');
             run.native.rebase();run.failed=false;save(ctx,'compacted');
@@ -274,7 +315,7 @@ export default function astra(pi: ExtensionAPI) {
         }
         media=undefined;
     });
-    pi.on('cache_warming_decision',()=>{if (wsOnly || run?.native) return {action:'stop'};});
+    pi.on('cache_warming_decision',()=>{if (wsOnly || run?.native || kit.enabled) return {action:'stop'};});
 
     function command(name:string, description:string,
         handler:(arg:string,ctx:ExtensionCommandContext)=>void|Promise<void>, choices:string[]=[]) {
@@ -284,7 +325,7 @@ export default function astra(pi: ExtensionAPI) {
                 if (!target(ctx.model)) return note(ctx,`仅对 ${PROVIDER}/${MODEL} 生效。`,'warning');
                 const arg=raw.trim();
                 const allowedBusy = (name==='persistent' && ['stop','pause','off','status',''].includes(arg)) ||
-                    (name==='astra-compact' && (!arg || arg==='status'));
+                    (['astra-compact','astra-tools'].includes(name) && (!arg || arg==='status'));
                 if (!ctx.isIdle() && !allowedBusy) return note(ctx,'请先等待当前任务结束，或使用 Esc 中止。','warning');
                 await handler(arg,ctx);
             }});
@@ -292,7 +333,7 @@ export default function astra(pi: ExtensionAPI) {
     function state(ctx:ExtensionContext) { paint(ctx);note(ctx,`Astra: ${summary() || '默认设置'}（? 表示尚未验证）`); }
     command('capabilities','Astra 选项及网关缓存的能力（不发模型请求）',async(arg,ctx)=>{
         if (!['','local'].includes(arg)) return note(ctx,'/capabilities [local]','warning');
-        const info=`${PROVIDER}/${MODEL} · ${ctx.thinkingLevel} · ${summary() || '默认设置'}\n/persistent /goal /ultra /fast /vision /verbosity /astra-ws /astra-route /native-tools /astra-media /astra-compact /astra-schema /astra-reset`;
+        const info=`${PROVIDER}/${MODEL} · ${ctx.thinkingLevel} · ${summary() || '默认设置'}\n/persistent /goal /ultra /fast /vision /verbosity /astra-ws /astra-route /astra-tools /native-tools /astra-media /astra-compact /astra-schema /astra-reset`;
         if (arg==='local') return note(ctx,info);
         const n=epoch;
         try {
@@ -308,23 +349,55 @@ export default function astra(pi: ExtensionAPI) {
             catch { if (n===epoch) note(ctx,'网关未确认通道路由，设置未改变。','warning');return; }
         }
         if (n!==epoch || !ctx.isIdle()) return;
-        resetCompaction(); armed='off'; s.route=arg; routeBase=ctx.model!.baseUrl; returnedTier=''; state(ctx);
+        resetCompaction();kit.clear(); armed='off'; s.route=arg; routeBase=ctx.model!.baseUrl; returnedTier=''; state(ctx);
     },['auto','codex','siwc']);
-    command('astra-ws','可选 WebSocket 增量传输（仅本会话）；不更改模型和思考强度',async(arg,ctx)=>{
+    function wsRetryEnabled() {
+        const retry=pi.getSettings().retry;
+        return retry?.enabled!==false && retry?.maxRetries!==0;
+    }
+    command('astra-ws','设置并保存 WebSocket 增量传输偏好',async(arg,ctx)=>{
         if (!arg || arg==='status') {
             const label=wsOnly ? 'WS Only · ' : '';
             if (wsPending) return note(ctx,label+'WS? · 已启用，首次请求前检查网关能力。');
             const a=transport?.stats;
             return note(ctx,a ? [label+wire,'全量 '+a.full,'增量 '+a.delta,'回退 '+a.fallback,
-                wsOnly && ('重连 '+a.reconnect+' · 恢复 '+a.resumes+(transport?.resume?'':'（网关不支持断线续收）')),
+                '重连 '+a.reconnect+' · 恢复 '+a.resumes+(transport?.resume?'':'（网关不支持断线续收）'),
+                '原请求重试 '+a.retries+(!transport?.upstreamInterrupt?'（网关不能确认上游中断）':
+                    wsRetryEnabled()?'':'（Pi 已关闭重试）'),
                 'WS 请求体 '+a.bytes+' B / 对应全量 '+a.fullBytes+' B',
                 a.input ? '缓存读取 '+a.read+'/'+a.input+' ('+(100*a.read/a.input).toFixed(1)+'%)' : '暂无缓存统计'].filter(Boolean).join(' · ') : 'WebSocket 关闭 · 原始 HTTP SSE');
         }
-        if (arg==='off') {stopSocket();state(ctx);return;}
-        if (arg!=='on' && arg!=='only') return note(ctx,'/astra-ws on|only|off|status','warning');
-        if (transport && !transport.disabled && wsOnly===(arg==='only')) return state(ctx);
-        await enableSocket(ctx,false,arg==='only');
+        if (!['off','on','only'].includes(arg)) return note(ctx,'/astra-ws on|only|off|status','warning');
+        const n=epoch;
+        if (arg==='off') {stopSocket();state(ctx);}
+        else if (transport && !transport.disabled && wsOnly===(arg==='only')) state(ctx);
+        else await enableSocket(ctx,false,arg==='only');
+        // Persist the requested policy, not the temporary result of the handshake.
+        if (n===epoch) await persist(ctx,{ws:arg==='only'?'only':arg==='on'});
     },['status','only','on','off']);
+    function installAdapter(ctx:ExtensionContext,adapter:ReturnType<typeof import('@earendil-works/pi-ai/compat').openAIResponsesApi>,
+        base:string,generation:number,socket?:Transport,only=false) {
+        if (ctx.modelRegistry.getRegisteredProviderConfig(PROVIDER) || ctx.modelRegistry.getRegisteredNativeProvider(PROVIDER))
+            throw Error('已有其他扩展接管此提供商');
+        const sessionId=ctx.sessionManager.getSessionId();
+        const endpoint=base.replace(/\/$/,'')+'/responses';
+        pi.registerProvider(PROVIDER, {api:API,streamSimple(model,context,options={}) {
+            const local=target(model) && model.baseUrl===base && options.sessionId===sessionId &&
+                generation===wsGeneration && !!run;
+            const use=local && socket && !socket.disabled;
+            // A pending WS retry must not silently fall through to HTTP if
+            // the model endpoint or session changed before Pi rebuilt the turn.
+            const retryKey=generation===wsGeneration && target(model) ? run?.wsRetryKey : undefined;
+            if (retryKey && local && run) run.wsRetryKey=undefined;
+            const fetcher=options.fetch ?? globalThis.fetch;
+            const opts=use || retryKey || (only && target(model)) ? {...options,maxRetries:0,
+                fetch:((url,init)=>use && socket ? socket.send(url,init,fetcher,endpoint,options.signal,options.timeoutMs,retryKey) :
+                    Promise.resolve(wsOnlyError())) as typeof fetch} : options;
+            const projected=local && kit.enabled ? toolModel(model,kit.additionalTools,kit.grammar) : model;
+            return adapter.streamSimple(projected as Parameters<typeof adapter.streamSimple>[0],context,opts);
+        }});
+        adapterInstalled=true;
+    }
     async function enableSocket(ctx:ExtensionContext, automatic:boolean, only=wsOnly) {
         stopSocket();
         wsOnly=only;
@@ -341,26 +414,15 @@ export default function astra(pi: ExtensionAPI) {
             if (data.features?.websocket_delta!==true) return unavailable('网关未启用 WebSocket');
             const {openAIResponsesApi}=await import('@earendil-works/pi-ai/compat');
             if (!current()) return;
-            if (ctx.modelRegistry.getRegisteredProviderConfig(PROVIDER) || ctx.modelRegistry.getRegisteredNativeProvider(PROVIDER))
-                return unavailable('已有其他扩展接管此提供商');
-            const adapter=openAIResponsesApi();
-            const sessionId=ctx.sessionManager.getSessionId();
-            const endpoint=base.replace(/\/$/,'')+'/responses';
-            const socket=new Transport((value:string)=>{
+            const socket=new Transport((value:string,retryKey?:string)=>{
                 if (generation!==wsGeneration) return;
                 if (run && value==='WS 429') run.retryableLimit=true;
+                if (run && retryKey && !run.wsRetried) run.wsFailure={key:retryKey};
                 wire=value;paint(ctx);
                 if (value==='SSE') note(ctx,'WebSocket 不可续接，已切回全量 SSE。','warning');
-            },globalThis.WebSocket,{only,resume:data.features.websocket_resume===true});
-            pi.registerProvider(PROVIDER, {api:API,streamSimple(model,context,options={}) {
-                const use=target(model) && model.baseUrl===base && options.sessionId===sessionId &&
-                    generation===wsGeneration && !!run && !socket.disabled;
-                const fetcher=options.fetch ?? globalThis.fetch;
-                const opts=use || (only && target(model)) ? {...options,maxRetries:0,
-                    fetch:((url,init)=>use ? socket.send(url,init,fetcher,endpoint,options.signal,options.timeoutMs) :
-                        Promise.resolve(wsOnlyError())) as typeof fetch} : options;
-                return adapter.streamSimple(model as Parameters<typeof adapter.streamSimple>[0],context,opts);
-            }});
+            },globalThis.WebSocket,{only,resume:data.features.websocket_resume===true,
+                upstreamInterrupt:data.features.websocket_upstream_interrupt===true});
+            installAdapter(ctx,openAIResponsesApi(),base,generation,socket,only);
             transport=socket;wire='WS?';
             if (!automatic) state(ctx);
         } catch {
@@ -370,22 +432,28 @@ export default function astra(pi: ExtensionAPI) {
         }
     }
     command('astra-reset','复位本扩展，不改 Pi 的模型设置',(_,ctx)=>{reset(ctx);state(ctx);});
+    command('astra-tools','设置并保存搜索、动态工具和 Lark 语法偏好',async(arg,ctx)=>{
+        if (!arg || arg==='status') return note(ctx,kit.status());
+        const patch=toolChange(arg);
+        if (!patch) return note(ctx,'/astra-tools on | off | search client|off | server <函数名...> | additional on|off | grammar on|off | status','warning');
+        const current=kit.options;
+        const next={...current,...patch};
+        if (next.toolSearch!==current.toolSearch || next.additionalTools!==current.additionalTools || next.grammar!==current.grammar) {
+            try {applyTools(next);}
+            catch (err) {return note(ctx,err instanceof Error?err.message:'未能切换原生工具。','warning');}
+            if (!kit.enabled && !transport && adapterInstalled) stopSocket();
+            resetCompaction();paint(ctx);
+        }
+        note(ctx,kit.status());
+        await persist(ctx,patch);
+    },['on','off','client','server','search client','search off','additional on','additional off','grammar on','grammar off','status']);
     command('fast','查看或保存 Fast 请求偏好（高速档可能额外消耗额度）',async(arg,ctx)=>{
         if (!arg || arg==='status') return note(ctx,`Fast 请求：${s.fast?'开':'关'} · 默认：${preferences.fast?'开':'关'}`);
         if (arg!=='on' && arg!=='off') return note(ctx,'/fast on|off|status','warning');
-        const enabled=arg==='on', n=epoch;
+        const enabled=arg==='on';
         s.fast=enabled;returnedTier='';paint(ctx);
         const label=enabled?'已开启 Fast 请求（可能额外消耗额度）':'已关闭 Fast 请求';
-        try {
-            if (!preferencesPath) throw Error('Agent directory unavailable');
-            await saveFast(preferencesPath,enabled);
-        } catch {
-            if (n===epoch) note(ctx,label+'，但未保存；请检查 siwc-astra.json 格式和写入权限。','warning');
-            return;
-        }
-        if (n!==epoch) return;
-        preferences.fast=enabled;
-        note(ctx,label+'，已保存为默认值。',enabled?'warning':'info');
+        await persist(ctx,{fast:enabled},label);
     },['status','on','off']);
     command('ultra','Pi 子代理协作策略（非原生推理档）',(arg,ctx)=>{
         if (arg!=='on' && arg!=='off') return note(ctx,'/ultra on|off','warning');
@@ -419,7 +487,7 @@ export default function astra(pi: ExtensionAPI) {
         replay.clear();s.tools=tools;image=undefined;state(ctx);
         if (tools.length) note(ctx,'上游直接执行托管工具，可能消耗额外额度；不会自动降级。','warning');
     },['off','web','image','code']);
-    command('astra-compact','原生内联压缩：now（立即一次）、auto（上游）、codex（窗口 90%）、token 阈值、status 或 off',(arg,ctx)=>{
+    command('astra-compact','保存原生压缩：auto、codex（窗口 90%）、固定阈值、off；now 仅一次，status 查看',async(arg,ctx)=>{
         if (arg==='now') return compactNow(ctx);
         if (!arg || arg==='status') {
             if (!s.compaction && !compactCount && !run?.compactNow) return note(ctx,'原生内联压缩关闭。');
@@ -439,6 +507,7 @@ export default function astra(pi: ExtensionAPI) {
         }
         if (next?.threshold && next.threshold<16000) note(ctx,'很低的阈值适合小型验证，可能频繁压缩并增加消耗。','warning');
         state(ctx);
+        await persist(ctx,{compact:next?.mode==='fixed'?String(next.threshold):arg});
     },['now','auto','codex','status','off','200000']);
     command('astra-save-image','把最近一次上游 PNG 结果另存到新文件',async(arg,ctx)=>{
         try {await saveImage(image,ctx.cwd,arg);note(ctx,'PNG 已保存。');}
@@ -548,6 +617,14 @@ export default function astra(pi: ExtensionAPI) {
             if (n!==epoch) return;
             if (wsOnly && !transport) {ctx.abort();return;}
         }
+        if (kit.enabled && !adapterInstalled) {
+            const n=epoch, generation=wsGeneration;
+            try {
+                const {openAIResponsesApi}=await import('@earendil-works/pi-ai/compat');
+                if (n!==epoch || generation!==wsGeneration) {ctx.abort();return;}
+                installAdapter(ctx,openAIResponsesApi(),ctx.model!.baseUrl,generation);
+            } catch {note(ctx,'无法安装原生工具适配器，请检查提供商冲突或 /astra-tools off。','error');ctx.abort();return;}
+        }
         if (e.messageType!=='user') return; // Maintenance does not consume a pre-armed task.
         const submission=pending?.prompt===e.prompt ? pending : undefined;
         media=submission?.item; discardPending();
@@ -577,7 +654,10 @@ export default function astra(pi: ExtensionAPI) {
     }
     pi.on('turn_start',()=>{
         capture=undefined;
-        if (run) {run.retryableLimit=false;run.finished=false;run.native?.resetAttempt();}
+        if (run) {
+            run.wsFailure=undefined;
+            run.retryableLimit=false;run.finished=false;run.native?.resetAttempt();
+        }
     });
     pi.on('before_provider_headers',(e,ctx)=>{
         if (run && target(ctx.model) && s.route!=='auto' && routeBase===ctx.model!.baseUrl)
@@ -600,7 +680,14 @@ export default function astra(pi: ExtensionAPI) {
         // setActiveTools. Do not advertise a clock whose task has ended.
         if (!client && clockRegistered && Array.isArray(p.tools) && p.tools.some(isClientClock))
             p={...p,tools:p.tools.filter((tool:unknown)=>!isClientClock(tool))};
-        capture=(native || s.tools.length || settings.compaction || media?.tool) ? new Capture() : undefined;
+        if (kit.enabled) {
+            try {p=kit.request(p,clockRegistered?client:undefined);}
+            catch (err) {
+                note(ctx,'原生工具状态不一致，已停止。请检查 /astra-tools status 或关闭。'+(err instanceof Error?err.message:''),'error');
+                ctx.abort();return;
+            }
+        }
+        capture=(kit.enabled || native || s.tools.length || settings.compaction || media?.tool) ? new Capture() : undefined;
         if (capture && settings.compaction) capture.prefix=inputPrefix(p.input);
         if (compact) lastSaved=0;
         const applyVision=s.vision!=='auto' && p.input.some((item:any)=>{
@@ -626,9 +713,15 @@ export default function astra(pi: ExtensionAPI) {
             }
             manual.sent=true;
             next.tools=[];
+            next.input=next.input.filter((x:any)=>x.type!=='additional_tools').map((x:any)=>
+                x.type==='tool_search_output' ? {...x,tools:[]} : x);
             delete next.tool_choice;
             delete next.parallel_tool_calls;
-            next.max_output_tokens=Math.min(next.max_output_tokens ?? 256,256);
+            // The output budget includes reasoning, not just the visible OK. Keep
+            // Pi's tighter context clamp and change effort only on this request.
+            delete next.reasoning_effort;
+            next.reasoning={...next.reasoning,effort:'low'};
+            next.max_output_tokens=Math.min(COMPACT_OUTPUT_LIMIT,ctx.model!.maxTokens ?? Infinity,next.max_output_tokens ?? Infinity);
         }
         if (client) {
             if (!run.deadline || Date.now()>=run.deadline) {ctx.abort();return;}
@@ -638,7 +731,7 @@ export default function astra(pi: ExtensionAPI) {
         awaitingManualReplay=false;
         if (compact && next && !native && !media && !s.tools.length) {
             const original=next.input;
-            next.input=replay.compact(original);
+            next.input=replay.compact(original,kit.enabled && !kit.additionalTools ? next.tools : undefined);
             lastSaved=original.length-next.input.length;
         }
         if (native && run.native) {
@@ -678,6 +771,15 @@ export default function astra(pi: ExtensionAPI) {
         if (m.role!=='assistant') return;
         if (run?.compactNow && (m.stopReason==='toolUse' || m.content.some(b=>b.type==='toolCall')))
             return {message:{...m,content:[],stopReason:'error',errorMessage:'Astra：手动压缩期间禁止执行工具。'}};
+        if (kit.enabled && run && !run.compactNow && target(ctx.model)) {
+            const response=capture?.complete;
+            const message=kit.message(m,response);
+            if (message) {
+                if (task && (!response || task.validate(response.output)))
+                    return {message:{...m,content:[],stopReason:'error',errorMessage:'Astra：未确认原生计时，未执行搜索。'}};
+                return {message};
+            }
+        }
         if (!task || !target(ctx.model)) return;
         if (m.stopReason==='toolUse') {
             // Pi persists message_end *before* it dispatches local calls. Turn an
@@ -705,6 +807,12 @@ export default function astra(pi: ExtensionAPI) {
         if (e.outcome!=='completed' || !['stop','toolUse'].includes(m.stopReason)) {
             capture=undefined;
             if (run.compactNow) {
+                if (m.stopReason==='length') {
+                    const {output,reasoning}=m.usage ?? {};
+                    const usage=Number.isSafeInteger(output) && Number.isSafeInteger(reasoning)
+                        ? `，输出 ${output} tokens，其中推理 ${reasoning}` : '';
+                    run.compactNow.failure=`上游因输出上限截断了响应（max_output_tokens${usage}）`;
+                }
                 if (m.stopReason==='error') ctx.abort(); // Do not enter Pi's normal retry loop.
                 return;
             }
@@ -727,9 +835,19 @@ export default function astra(pi: ExtensionAPI) {
                 return;
             }
             if (m.stopReason==='error' && run.retryableLimit) return;
+            // Only a scoped transport failure qualifies, never an error string alone.
+            if (run.wsFailure && !run.failed && run.userSeen &&
+                (run.mode==='off' || run.mode==='agent') && !media && !s.tools.length &&
+                e.outcome==='error' && m.stopReason==='error' && m.errorMessage?.includes(UPSTREAM_INTERRUPTED) &&
+                e.messageEntryId && !e.toolResults.length &&
+                m.content.every(b=>b.type==='text' || b.type==='thinking') &&
+                !e.continue && !ctx.signal?.aborted && !ctx.hasPendingMessages() && !e.context.pendingMessages.length) {
+                run.wsFailure.entry=e.messageEntryId;return;
+            }
             run.failed=true;
             return;
         }
+        if (kit.enabled) kit.results(e.toolResults);
         run.finished=m.stopReason==='stop';
         run.tokens+=m.usage?.output ?? 0;
         run.last=m.content.filter(b=>b.type==='text').map(b=>b.text).join('\n').trim();
@@ -753,9 +871,16 @@ export default function astra(pi: ExtensionAPI) {
         const manual=run.compactNow;
         const previous=replay.latest;
         const encrypted=response.output.some(isCompact);
-        if (manual && (!manual.sent || !prefix || !run.finished || !encrypted || ctx.signal?.aborted)) return;
-        const error=replay.record(response,manual?.settings ?? s,run.mode==='native',!!media?.tool,run.native?.update,prefix);
-        if (manual && (error || !replay.latest || replay.latest===previous)) return;
+        if (manual && (!manual.sent || !prefix || !run.finished || ctx.signal?.aborted)) return;
+        if (manual && !encrypted) {
+            manual.failure='上游已完成响应，但未返回有效的加密压缩项';
+            return;
+        }
+        const error=replay.record(response,manual?.settings ?? s,run.mode==='native',!!media?.tool,run.native?.update,prefix,kit.server);
+        if (manual && (error || !replay.latest || replay.latest===previous)) {
+            manual.failure='加密压缩项未通过回放校验';
+            return;
+        }
         if (error) replayFailure(ctx,error);
         else if ((manual || s.compaction) && encrypted) {
             compactCount++;lastCompactInput=response.inputTokens;paint(ctx);
@@ -766,6 +891,22 @@ export default function astra(pi: ExtensionAPI) {
         }
     });
     pi.on('agent_before_settle',(e,ctx)=>{
+        if (run?.wsFailure?.entry) {
+            const {entry,key}=run.wsFailure;
+            run.wsFailure=undefined;
+            if (!transport || transport.disabled || !wsRetryEnabled() || run.wsRetried ||
+                e.outcome!=='error' || e.continue || !target(ctx.model) || ctx.signal?.aborted ||
+                ctx.hasPendingMessages() || e.context.pendingMessages.length ||
+                e.context.contextEntries.findLast(x=>x.messages.length)?.sourceEntry.id!==entry) {
+                run.failed=true;return;
+            }
+            // Drop only the failed attempt from the model projection. Pi reissues
+            // the same turn (including any completed tool results), not a prompt.
+            // The transport must verify the full request before sending it.
+            run.wsRetried=true;run.wsRetryKey=key;
+            note(ctx,'WS 上游流已中断，无法续收。将核对并重试原请求一次。','warning');
+            return {entries:[...e.entries,{type:'context_edit',targetId:entry,replacement:null}],continue:true};
+        }
         const task=run?.native;
         if (task?.retryEntry && e.outcome==='error' && !task.controller.signal.aborted && !e.continue &&
             target(ctx.model) && !ctx.hasPendingMessages() && !e.context.pendingMessages.length &&
