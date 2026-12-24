@@ -6,6 +6,7 @@ import {API, MODEL, PROVIDER, CLIENT_CLOCK, Capture, Replay, catalogSummary, cli
 import {attachment, mediaUsage, parseMedia, saveImage} from './media.mjs';
 import {Transport, UPSTREAM_INTERRUPTED, wsOnlyError} from './transport.mjs';
 import {AstraTools, toolChange, toolModel, validSearch} from './tools.mjs';
+import {CodexAgents} from './agents.mjs';
 import {CHECKPOINT, NativeTask, RESUME, checkpoint, localTime, scope} from './native.mjs';
 
 const MARK = '[[ASTRA:CONTINUE]]';
@@ -17,15 +18,21 @@ const COMPACT_OUTPUT_LIMIT = 16384;
 const normal = 'off';
 type Mode = 'agent' | 'native' | 'client' | 'off';
 type Run = {mode: Mode, remaining:number, started:number, tokens:number, deadline?:number, effortWarned?:boolean,
-    last:string, seen:Set<string>, failed:boolean, userSeen:boolean, retryableLimit?:boolean,
+    last:string, seen:Set<string>, failed:boolean, userSeen:boolean, retryableLimit?:boolean, limitRetries?:number,
     wsFailure?:{key:string,entry?:string}, wsRetryKey?:string, wsRetried?:boolean,
     native?:NativeTask, origin?:string, user?:string, finished?:boolean, unsupportedClock?:boolean,
-    compactNow?:{settings:Settings, sent:boolean, confirmed:boolean, failure?:string}};
+    agentHttpStatus?:number, effortRetryEntry?:string, hasAgentReplay?:boolean,
+    compactNow?:{settings:Settings, sent:boolean, confirmed:boolean, failure?:string, beginQueuedTask?:()=>void}};
 type Settings = Omit<ReturnType<typeof defaults>, 'tools'> & {tools:Record<string,unknown>[]};
 type Media = Awaited<ReturnType<typeof attachment>>;
 
-type Preferences={ws:boolean|'only',fast:boolean,compact:string,toolSearch:string,additionalTools:boolean,grammar:boolean};
-const basePreferences=():Preferences=>({ws:false,fast:false,compact:'off',toolSearch:'off',additionalTools:false,grammar:false});
+type AgentMode='off'|'on'|'readonly'|'dev';
+type Preferences={ws:boolean|'only',fast:boolean,compact:string,toolSearch:string,additionalTools:boolean,grammar:boolean,
+    agentMode:AgentMode,agentOptions?:Record<string,number|string>};
+const basePreferences=():Preferences=>({ws:false,fast:false,compact:'off',toolSearch:'off',additionalTools:false,grammar:false,agentMode:'off'});
+function isAgentMode(value:unknown):value is AgentMode {
+    return value==='off' || value==='on' || value==='readonly' || value==='dev';
+}
 
 async function readPreferences(path:string):Promise<Record<string,unknown>> {
     let raw:string;
@@ -76,9 +83,8 @@ async function discover(ctx: ExtensionContext) {
 }
 
 // Opt in explicitly. This is local orchestration, not an undocumented effort value.
-function instructions(ultra: boolean, mode: Mode) {
+function goalInstructions(mode: Mode) {
     const lines = [];
-    if (ultra) lines.push('For independent subtasks where it helps, proactively use the existing subagent tool, up to two non-recursive workers. Prefer read-only review. Give each worker a narrow scope and verify results yourself. Do not delegate secrets, permissions or actions requiring user approval.');
     if (mode==='agent' || mode==='native') lines.push('Finish the user’s requested objective, verify outcomes with relevant checks, and stop when done, blocked, or approval is needed. No scope expansion or new permissions. Do not invent follow-up work.');
     if (mode === 'agent') lines.push(`If there is actionable unfinished work but you need another turn, state the concrete next step and end with ${MARK} on a line of its own. Never request a continuation when waiting for user input, after completion, or without progress.`);
     return lines.join('\n');
@@ -99,6 +105,9 @@ export default function astra(pi: ExtensionAPI) {
     let image:string|undefined, epoch=0, routeBase='', returnedTier='';
     const replay = new Replay();
     const kit=new AstraTools(pi,()=>run && capture?.complete);
+    const agents=new CodexAgents(pi);
+    // The saved preference is not proof that this project/session can use V2.
+    let pendingAgentMode:AgentMode='off';
     let adapterInstalled=false;
     let transport:Transport|undefined, wire='', wsGeneration=0, wsPending=false, wsOnly=false;
     function stopSocket() {
@@ -186,7 +195,11 @@ export default function astra(pi: ExtensionAPI) {
     }
     function summary(view: 'footer' | 'details' = 'details') {
         const mode = run?.mode ?? armed;
-        return [wsOnly && 'WS Only', wsPending ? 'WS?' : wire,s.route !== 'auto' && s.route, s.fast && mode!=='client' && (returnedTier ? 'Fast→'+returnedTier : 'Fast?'), s.ultra && 'Ultra·Pi',
+        return [wsOnly && 'WS Only', wsPending ? 'WS?' : wire,
+            run?.limitRetries && !run.retryableLimit && '限流后重试 '+run.limitRetries,
+            agents.enabled ? 'Codex V2 '+agents.profile+(agents.box?.running?' · 子任务 '+agents.box.running:'') : s.route !== 'auto' && s.route,
+            pendingAgentMode!=='off' && s.route!=='siwc' && mode==='off' && 'Codex V2? '+pendingAgentMode,
+            s.fast && mode!=='client' && (returnedTier ? 'Fast→'+returnedTier : 'Fast?'),
             mode==='agent' && `续跑≤${run?.remaining ?? limit}`, mode==='native' && (run?.native?.label() ?? `原生 API? · 续期≤${extra}${hybrid?' · 混合':''}`),
             mode==='client' && (run?.deadline ? `Pi 时限 ${new Date(run.deadline).toISOString().slice(11,19)} UTC` : `Pi 时限 ${clientMinutes}min`),
             s.verbosity!=='auto' && `回答:${s.verbosity}`, s.vision!=='auto' && `图:${s.vision}`,
@@ -256,10 +269,14 @@ export default function astra(pi: ExtensionAPI) {
         try {pi.sendUserMessage(prompt);} catch (e) {discardPending();throw e;}
     }
     function reset(ctx:ExtensionContext, shutdown=false) {
-        stopSocket();clearClock();resetCompaction();kit.disable();
+        stopSocket();clearClock();resetCompaction();agents.disable();kit.disable();
         run?.native?.controller.abort();
         epoch++; s = defaults(); run=undefined; armed=normal; limit=3; routeBase=''; returnedTier='';
+        pendingAgentMode='off';
         if (!shutdown && target(ctx.model)) {
+            // Do not turn a headless CLI or a generic Pi child into a root
+            // orchestrator. No auth, network or new tools at session_start.
+            if (ctx.hasUI && ctx.isProjectTrusted?.()) pendingAgentMode=preferences.agentMode;
             s.fast=preferences.fast;
             wsOnly=preferences.ws==='only';
             wsPending=!!preferences.ws;
@@ -282,14 +299,18 @@ export default function astra(pi: ExtensionAPI) {
         await writes;
         preferences=basePreferences();
         preferencesPath=undefined;
+        agents.configure({});
         try {
             const {getAgentDir}=await import('@earendil-works/pi-coding-agent');
             preferencesPath=join(getAgentDir(),'siwc-astra.json');
             const config=await readPreferences(preferencesPath);
             preferences={ws:config.ws==='only'?'only':config.ws===true, fast:config.fast===true,
+                agentMode:isAgentMode(config.agentMode)?config.agentMode:'off',
                 compact:typeof config.compact==='string'?config.compact:'off',
                 toolSearch:typeof config.toolSearch==='string' && validSearch(config.toolSearch)?config.toolSearch:'off',
                 additionalTools:config.additionalTools===true,grammar:config.grammar===true};
+            try {agents.configure(config.agentOptions);}
+            catch {note(ctx,'agentOptions 无效，使用默认协作参数。','warning');}
         } catch {
             note(ctx,'无法读取 siwc-astra.json，使用安全默认值，不自动改写该文件。','warning');
         }
@@ -315,7 +336,10 @@ export default function astra(pi: ExtensionAPI) {
         }
         media=undefined;
     });
-    pi.on('cache_warming_decision',()=>{if (wsOnly || run?.native || kit.enabled) return {action:'stop'};});
+    pi.on('cache_warming_decision',()=>{if (wsOnly || run?.native || kit.enabled || agents.enabled) return {action:'stop'};});
+    pi.on('tool_call',e=>{
+        if (agents.block(e.toolName)) return {block:true,reason:'Codex V2 已开启，通用子代理请先 /astra-agents off。'};
+    });
 
     function command(name:string, description:string,
         handler:(arg:string,ctx:ExtensionCommandContext)=>void|Promise<void>, choices:string[]=[]) {
@@ -325,15 +349,18 @@ export default function astra(pi: ExtensionAPI) {
                 if (!target(ctx.model)) return note(ctx,`仅对 ${PROVIDER}/${MODEL} 生效。`,'warning');
                 const arg=raw.trim();
                 const allowedBusy = (name==='persistent' && ['stop','pause','off','status',''].includes(arg)) ||
-                    (['astra-compact','astra-tools'].includes(name) && (!arg || arg==='status'));
+                    (['astra-compact','astra-tools','astra-agents'].includes(name) && (!arg || arg==='status')) ||
+                    (name==='astra-agents' && (arg==='list' || arg==='help' || arg.startsWith('stop ')));
                 if (!ctx.isIdle() && !allowedBusy) return note(ctx,'请先等待当前任务结束，或使用 Esc 中止。','warning');
+                if (agents.enabled && (name==='goal' || name==='persistent' || name==='astra-route'))
+                    return note(ctx,'Codex V2 限定 Codex 通道。切换通道或使用 /goal、/persistent 前请 /astra-agents off。','warning');
                 await handler(arg,ctx);
             }});
     }
     function state(ctx:ExtensionContext) { paint(ctx);note(ctx,`Astra: ${summary() || '默认设置'}（? 表示尚未验证）`); }
     command('capabilities','Astra 选项及网关缓存的能力（不发模型请求）',async(arg,ctx)=>{
         if (!['','local'].includes(arg)) return note(ctx,'/capabilities [local]','warning');
-        const info=`${PROVIDER}/${MODEL} · ${ctx.thinkingLevel} · ${summary() || '默认设置'}\n/persistent /goal /ultra /fast /vision /verbosity /astra-ws /astra-route /astra-tools /native-tools /astra-media /astra-compact /astra-schema /astra-reset`;
+        const info=`${PROVIDER}/${MODEL} · ${ctx.thinkingLevel} · ${summary() || '默认设置'}\n/persistent /goal /fast /vision /verbosity /astra-ws /astra-route /astra-agents /astra-tools /native-tools /astra-media /astra-compact /astra-schema /astra-reset`;
         if (arg==='local') return note(ctx,info);
         const n=epoch;
         try {
@@ -341,6 +368,80 @@ export default function astra(pi: ExtensionAPI) {
             if (n===epoch) note(ctx,info+'\n网关 WebSocket: '+(result.data.features?.websocket_delta?'可选':'未启用')+'\n上游目录声明，非推理验证：\n'+result.summary);
         } catch { if (n===epoch) note(ctx,info+'\n未取得 v1 能力清单，请确认网关已升级和连接正常。','warning'); }
     },['local']);
+    function activateAgents(ctx:ExtensionContext,mode:AgentMode,route:{
+        listed:boolean,source?:string,metadata?:{multi_agent_version?:string,supported_reasoning_levels?:unknown}
+    }) {
+        if (mode==='off' || !route?.listed || route.source!=='upstream' || route.metadata?.multi_agent_version!=='v2') {
+            note(ctx,'Codex 独立目录未声明 multi_agent_version=v2，未开启。可用 /astra-agents off 取消默认模式。','warning');
+            return false;
+        }
+        if (agents.enabled) agents.disable();
+        agents.enable(ctx.model!.baseUrl,mode,route.metadata.supported_reasoning_levels);
+        pendingAgentMode='off';
+        resetCompaction();kit.clear();paint(ctx);
+        return true;
+    }
+    command('astra-agents','保存 Codex V2 模式：on 自主分工，off 恢复通用工具',async(arg,ctx)=>{
+        const settings=()=>agents.settings(ctx.thinkingLevel);
+        if (!arg || arg==='status') {
+            const live=agents.enabled ? agents.profile+' · '+(agents.status() || '尚未委派') :
+                pendingAgentMode!=='off' ? (s.route==='siwc'?'指定 SIWC，暂不启用':'下一次普通任务前验证（手动压缩也会验证）') :
+                preferences.agentMode!=='off' && !ctx.isProjectTrusted?.()?'关闭（项目未信任）':'关闭';
+            return note(ctx,'Codex V2 · '+live+' · 默认 '+preferences.agentMode);
+        }
+        if (arg==='list') return note(ctx,agents.list());
+        const stop=/^stop (all|[a-z0-9_]+|\/root(?:\/[a-z0-9_]+)*)$/.exec(arg);
+        if (stop) return note(ctx,'已请求中断 '+agents.stop(stop[1])+' 个工作者；已执行的操作不会回滚。');
+        if (arg==='clear') {agents.clear();return note(ctx,'已释放工作者上下文。');}
+        if (arg==='off') {
+            pendingAgentMode='off';
+            if (agents.enabled) {agents.disable();resetCompaction();kit.clear();}
+            paint(ctx);
+            return persist(ctx,{agentMode:'off'},'已关闭 Codex V2，恢复通用工具');
+        }
+        const change=/^(parallel|depth|timeout|budget|rounds|output|effort) ([a-z]+|[0-9]+)$/.exec(arg);
+        if (change || arg==='defaults') {
+            const previous=agents.options.depth;
+            try {
+                agents.configure(change ? {...agents.options,[change[1]]:change[1]==='effort'?change[2]:Number(change[2])} : {});
+            } catch {return note(ctx,'无效协作设置，使用 /astra-agents help 查看取值。','warning');}
+            const custom=change?.[1]==='effort' && (pendingAgentMode==='on' || (agents.enabled && agents.preset==='on'));
+            if (custom) {
+                agents.useCustomEffort();
+                if (pendingAgentMode==='on') pendingAgentMode='dev';
+                paint(ctx);
+            }
+            if (previous!==agents.options.depth) agents.clear();
+            await persist(ctx,{agentOptions:agents.options,...(custom?{agentMode:'dev' as const}:{})},settings());
+            return;
+        }
+        if (!isAgentMode(arg)) return note(ctx,
+            '/astra-agents on：主模型保留 Pi 档位，创建子代理时按任务选档，省略则跟随直接父级。off：恢复通用工具。\n'+
+            'readonly | status | list | stop <路径或 all> | clear\n'+
+            '高级：dev 使用自定义档位；parallel 1–32 · depth 1–8 · effort auto|low|medium|high|xhigh|max · timeout 分钟 · rounds 每任务轮数 · budget 总子请求 · output 单轮输出\n'+
+            '后四项 0 表示不另设限，defaults 恢复本机默认参数。切换模式或深度会释放工作者上下文。\n'+settings());
+        if (s.route==='siwc' || armed!=='off' || pending) return note(ctx,'请先取消 SIWC 限定或预置任务。','warning');
+        const n=epoch,base=ctx.model!.baseUrl;
+        if (!agents.enabled || arg!==agents.preset) {
+            // A failed request to restrict a development session must never
+            // leave a more permissive live or pending mode in effect.
+            if (arg==='readonly') {
+                pendingAgentMode='off';
+                if (agents.enabled) {agents.disable();resetCompaction();kit.clear();}
+                paint(ctx);
+            }
+            try {
+                const {data}=await discover(ctx);
+                if (n!==epoch || !ctx.isIdle() || ctx.model?.baseUrl!==base) return;
+                if (!activateAgents(ctx,arg,data.routes.codex)) return;
+            } catch {
+                if (n===epoch) note(ctx,'无法验证网关或注册协作工具，未保存新模式。','warning');
+                return;
+            }
+        }
+        await persist(ctx,{agentMode:arg},'已启用 Codex V2 · '+agents.profile+'（子任务单独消耗额度'+
+            (agents.mode==='dev'?'，共享工作区和已授权的编辑、终端工具':'')+'）');
+    },['on','off','status','readonly','list','stop all','clear','help']);
     command('astra-route','显式限定上游类型；需要支持该协议的网关',async(arg,ctx)=>{
         if (!['auto','codex','siwc'].includes(arg)) return note(ctx,'/astra-route auto|codex|siwc','warning');
         const n=epoch;
@@ -364,6 +465,8 @@ export default function astra(pi: ExtensionAPI) {
                 '重连 '+a.reconnect+' · 恢复 '+a.resumes+(transport?.resume?'':'（网关不支持断线续收）'),
                 '原请求重试 '+a.retries+(!transport?.upstreamInterrupt?'（网关不能确认上游中断）':
                     wsRetryEnabled()?'':'（Pi 已关闭重试）'),
+                transport?.uploadProgress?'网关上传回执 · 上传超时 '+a.uploadTimeouts:'网关不支持上传回执',
+                transport?.lastReason && '最近异常：'+transport.lastReason,
                 'WS 请求体 '+a.bytes+' B / 对应全量 '+a.fullBytes+' B',
                 a.input ? '缓存读取 '+a.read+'/'+a.input+' ('+(100*a.read/a.input).toFixed(1)+'%)' : '暂无缓存统计'].filter(Boolean).join(' · ') : 'WebSocket 关闭 · 原始 HTTP SSE');
         }
@@ -390,7 +493,11 @@ export default function astra(pi: ExtensionAPI) {
             const retryKey=generation===wsGeneration && target(model) ? run?.wsRetryKey : undefined;
             if (retryKey && local && run) run.wsRetryKey=undefined;
             const fetcher=options.fetch ?? globalThis.fetch;
+            // The OpenAI SDK normally aborts the whole fetch before its first
+            // response. Use Pi's disabled sentinel only for our WS transport:
+            // it owns connect/upload/response timers and any HTTP fallback.
             const opts=use || retryKey || (only && target(model)) ? {...options,maxRetries:0,
+                timeoutMs:use ? 0x7fff_ffff : options.timeoutMs,
                 fetch:((url,init)=>use && socket ? socket.send(url,init,fetcher,endpoint,options.signal,options.timeoutMs,retryKey) :
                     Promise.resolve(wsOnlyError())) as typeof fetch} : options;
             const projected=local && kit.enabled ? toolModel(model,kit.additionalTools,kit.grammar) : model;
@@ -398,7 +505,7 @@ export default function astra(pi: ExtensionAPI) {
         }});
         adapterInstalled=true;
     }
-    async function enableSocket(ctx:ExtensionContext, automatic:boolean, only=wsOnly) {
+    async function enableSocket(ctx:ExtensionContext, automatic:boolean, only=wsOnly, handshake?:Awaited<ReturnType<typeof discover>>) {
         stopSocket();
         wsOnly=only;
         const unavailable=(reason:string)=>note(ctx,reason+(only?'，WS Only 已阻止 HTTP 推理。':'，保持 SSE。'),'warning');
@@ -409,7 +516,7 @@ export default function astra(pi: ExtensionAPI) {
             target(ctx.model) && ctx.model?.baseUrl===base;
         try {
             if (typeof globalThis.WebSocket!=='function') return unavailable('Node 缺少 WebSocket');
-            const {data}=await discover(ctx);
+            const {data}=handshake ?? await discover(ctx);
             if (!current()) return;
             if (data.features?.websocket_delta!==true) return unavailable('网关未启用 WebSocket');
             const {openAIResponsesApi}=await import('@earendil-works/pi-ai/compat');
@@ -418,9 +525,10 @@ export default function astra(pi: ExtensionAPI) {
                 if (generation!==wsGeneration) return;
                 if (run && value==='WS 429') run.retryableLimit=true;
                 if (run && retryKey && !run.wsRetried) run.wsFailure={key:retryKey};
-                wire=value;paint(ctx);
-                if (value==='SSE') note(ctx,'WebSocket 不可续接，已切回全量 SSE。','warning');
+                wire=value==='WS 429'?'WS 429 · 上游限流，本轮未开始':value;paint(ctx);
+                if (value==='SSE') note(ctx,'WebSocket：'+(transport?.lastReason || '不可续接')+'，已切回全量 SSE。','warning');
             },globalThis.WebSocket,{only,resume:data.features.websocket_resume===true,
+                uploadProgress:data.features.websocket_upload_progress===true,
                 upstreamInterrupt:data.features.websocket_upstream_interrupt===true});
             installAdapter(ctx,openAIResponsesApi(),base,generation,socket,only);
             transport=socket;wire='WS?';
@@ -455,12 +563,6 @@ export default function astra(pi: ExtensionAPI) {
         const label=enabled?'已开启 Fast 请求（可能额外消耗额度）':'已关闭 Fast 请求';
         await persist(ctx,{fast:enabled},label);
     },['status','on','off']);
-    command('ultra','Pi 子代理协作策略（非原生推理档）',(arg,ctx)=>{
-        if (arg!=='on' && arg!=='off') return note(ctx,'/ultra on|off','warning');
-        if (arg==='on' && !pi.getActiveTools().includes('subagent')) return note(ctx,'没有启用 subagent 工具，未开启 Ultra。','warning');
-        s.ultra=arg==='on';state(ctx);
-        if (s.ultra) note(ctx,'由主模型判断是否委派，不改变当前思考档位。','warning');
-    },['on','off']);
     for (const [name,choices] of [['vision',['auto','original','high','low']],['verbosity',['auto','high','medium','low']]] as const) {
         command(name,`Astra ${name} ${choices.join('|')}`,(arg,ctx)=>{
             if (!(choices as readonly string[]).includes(arg)) return note(ctx,`/${name} ${choices.join('|')}`,'warning');
@@ -593,7 +695,10 @@ export default function astra(pi: ExtensionAPI) {
     });
     pi.on('message_start',(e,ctx)=>{
         // Queued input may arrive without another before_agent_start.
-        if (e.message.role==='user' || (e.message.role==='custom' && run?.compactNow?.sent)) finishCompactNow(ctx);
+        if (run?.compactNow && (e.message.role==='user' || (e.message.role==='custom' && run.compactNow.sent))) {
+            run.compactNow.beginQueuedTask?.();
+            finishCompactNow(ctx);
+        }
         if (!run || e.message.role!=='user') return;
         if (!run.userSeen) {run.userSeen=true;return;}
         // Queued steering/follow-ups are delivered without another before_agent_start.
@@ -605,15 +710,40 @@ export default function astra(pi: ExtensionAPI) {
     pi.on('before_agent_start',async (e,ctx)=>{
         const manual=e.messageType==='custom' && e.message.customType===COMPACT_TURN && run?.compactNow;
         if (!target(ctx.model) || (e.messageType!=='user' && !manual)) return;
+        if (agents.enabled && !agents.allowed(ctx)) {
+            note(ctx,'Codex V2 工具或模型端点已改变，请重新启用。','error');ctx.abort();return;
+        }
         if (s.route!=='auto' && routeBase!==ctx.model!.baseUrl) {
             const strict=wsOnly;
             reset(ctx);
             if (strict) wsOnly=wsPending=true;
         }
+        // A manual compaction can be the first request after reload. Validate
+        // the same Codex route before capturing a window for the next user turn.
+        let handshake:Awaited<ReturnType<typeof discover>>|undefined;
+        if (pendingAgentMode!=='off' && s.route!=='siwc' && (pending?.mode??armed)==='off') {
+            const n=epoch,base=ctx.model!.baseUrl,mode=pendingAgentMode;
+            try {
+                handshake=await discover(ctx);
+                if (n!==epoch || ctx.signal?.aborted) return;
+                if (ctx.model?.baseUrl!==base || !target(ctx.model) || mode!==pendingAgentMode || !ctx.isProjectTrusted()) {
+                    ctx.abort();return;
+                }
+                if (!activateAgents(ctx,mode,handshake.data.routes.codex)) {
+                    ctx.abort();return;
+                }
+            } catch {
+                if (n===epoch) {
+                    note(ctx,'未能恢复 Codex V2，已停止本次请求。检查网关及工具权限，或 /astra-agents off。','error');
+                    ctx.abort();
+                }
+                return;
+            }
+        }
         // An unavailable strict transport stays armed. Never silently use the stock provider.
         if (wsPending) {
             const n=epoch;
-            await enableSocket(ctx,true);
+            await enableSocket(ctx,true,wsOnly,handshake);
             if (n!==epoch) return;
             if (wsOnly && !transport) {ctx.abort();return;}
         }
@@ -625,11 +755,20 @@ export default function astra(pi: ExtensionAPI) {
                 installAdapter(ctx,openAIResponsesApi(),ctx.model!.baseUrl,generation);
             } catch {note(ctx,'无法安装原生工具适配器，请检查提供商冲突或 /astra-tools off。','error');ctx.abort();return;}
         }
+        const beginAgents=()=>{
+            // Only inherit project guidance Pi has already selected. Never read
+            // extra files, copy the conversation or inject delegation hints.
+            const rules=agents.mode==='dev' ? e.systemPromptOptions?.contextFiles?.map(f=>f.content).join('\n\n') : '';
+            agents.begin(ctx,transport,wsOnly,()=>paint(ctx),rules);
+        };
+        // Leave saved workers untouched even if maintenance fails or is cancelled.
+        if (manual && agents.enabled) manual.beginQueuedTask=beginAgents;
         if (e.messageType!=='user') return; // Maintenance does not consume a pre-armed task.
         const submission=pending?.prompt===e.prompt ? pending : undefined;
         media=submission?.item; discardPending();
         const mode=submission?.mode ?? armed;
         run=newRun(mode);
+        if (agents.enabled) beginAgents();
         armed='off';
         if (mode==='client') startClock(run,ctx);
         if (mode==='native') {
@@ -637,7 +776,7 @@ export default function astra(pi: ExtensionAPI) {
             if (media || s.tools.length) note(ctx,'本任务含媒体或托管工具，不创建可重启断点。','warning');
             else if (!ctx.sessionManager.getSessionFile()) note(ctx,'临时会话：断点仅在本进程中可用。','warning');
         }
-        const hint=instructions(s.ultra && pi.getActiveTools().includes('subagent'),run.native?.hybrid?'agent':run.mode);
+        const hint=goalInstructions(run.native?.hybrid?'agent':run.mode);
         paint(ctx);
         // Pi folds system patches into the first message for this adapter. Append a
         // task-local note instead so enabling /goal doesn't rewrite the entire prefix.
@@ -656,11 +795,14 @@ export default function astra(pi: ExtensionAPI) {
         capture=undefined;
         if (run) {
             run.wsFailure=undefined;
+            run.agentHttpStatus=undefined;run.effortRetryEntry=undefined;
+            run.limitRetries=run.retryableLimit ? (run.limitRetries??0)+1 : 0;
             run.retryableLimit=false;run.finished=false;run.native?.resetAttempt();
         }
     });
     pi.on('before_provider_headers',(e,ctx)=>{
-        if (run && target(ctx.model) && s.route!=='auto' && routeBase===ctx.model!.baseUrl)
+        if (run && target(ctx.model) && agents.enabled) e.headers['X-SIWC-Upstream']='codex';
+        else if (run && target(ctx.model) && s.route!=='auto' && routeBase===ctx.model!.baseUrl)
             e.headers['X-SIWC-Upstream']=s.route;
     });
     pi.on('before_provider_request',(e,ctx)=>{
@@ -668,7 +810,7 @@ export default function astra(pi: ExtensionAPI) {
         let p=e.payload as any;
         if (!run) return;
         if (!target(ctx.model) || p?.model!==MODEL || !Array.isArray(p.input)) {
-            if (run.compactNow) ctx.abort();
+            if (run.compactNow || agents.enabled) ctx.abort();
             return;
         }
         const native=run.mode==='native', client=run.mode==='client', manual=run.compactNow;
@@ -687,7 +829,15 @@ export default function astra(pi: ExtensionAPI) {
                 ctx.abort();return;
             }
         }
-        capture=(kit.enabled || native || s.tools.length || settings.compaction || media?.tool) ? new Capture() : undefined;
+        if (agents.enabled) {
+            try {
+                if (!agents.allowed(ctx)) throw Error();
+                p=agents.request(p,{maintenance:!!manual});
+            } catch {
+                note(ctx,'Codex V2：工具权限、会话或原生回放不匹配，已中止。','error');ctx.abort();return;
+            }
+        }
+        capture=(agents.enabled || kit.enabled || native || s.tools.length || settings.compaction || media?.tool) ? new Capture() : undefined;
         if (capture && settings.compaction) capture.prefix=inputPrefix(p.input);
         if (compact) lastSaved=0;
         const applyVision=s.vision!=='auto' && p.input.some((item:any)=>{
@@ -744,9 +894,11 @@ export default function astra(pi: ExtensionAPI) {
     });
     pi.on('after_provider_response',(e,ctx)=>{
         if (run?.native && target(ctx.model)) run.native.http(e.status,e.headers);
+        if (run && agents.enabled && target(ctx.model)) run.agentHttpStatus=e.status;
     });
     pi.on('provider_stream_event',(e,ctx)=>{
         if (!run || e.provider!==PROVIDER || e.model!==MODEL || e.api!==API) return;
+        run.agentHttpStatus=undefined;
         capture?.receive(e.data);
         run.native?.observe(e.data);
         const event=e.data as {type?:string,response?:{service_tier?:unknown,reasoning?:{effort?:unknown}}};
@@ -779,6 +931,10 @@ export default function astra(pi: ExtensionAPI) {
                     return {message:{...m,content:[],stopReason:'error',errorMessage:'Astra：未确认原生计时，未执行搜索。'}};
                 return {message};
             }
+        }
+        if (agents.enabled && run && target(ctx.model)) {
+            const message=agents.message(m,capture?.complete);
+            if (message) return {message};
         }
         if (!task || !target(ctx.model)) return;
         if (m.stopReason==='toolUse') {
@@ -835,6 +991,14 @@ export default function astra(pi: ExtensionAPI) {
                 return;
             }
             if (m.stopReason==='error' && run.retryableLimit) return;
+            if (e.outcome==='error' && m.stopReason==='error' && !m.responseId && !m.content.length &&
+                !e.toolResults.length && agents.rejectEffort(run.agentHttpStatus,m.errorMessage)) {
+                note(ctx,'Codex 拒绝扩展后的 spawn_agent 声明，子代理改为跟随直接父级。','warning');
+                paint(ctx);
+                if (!media && !s.tools.length && !e.continue && wsRetryEnabled()) run.effortRetryEntry=e.messageEntryId;
+                else run.failed=true;
+                return;
+            }
             // Only a scoped transport failure qualifies, never an error string alone.
             if (run.wsFailure && !run.failed && run.userSeen &&
                 (run.mode==='off' || run.mode==='agent') && !media && !s.tools.length &&
@@ -876,7 +1040,9 @@ export default function astra(pi: ExtensionAPI) {
             manual.failure='上游已完成响应，但未返回有效的加密压缩项';
             return;
         }
+        const previousBatch=replay.batches.at(-1);
         const error=replay.record(response,manual?.settings ?? s,run.mode==='native',!!media?.tool,run.native?.update,prefix,kit.server);
+        if (agents.calls.size && replay.batches.at(-1)!==previousBatch) run.hasAgentReplay=true;
         if (manual && (error || !replay.latest || replay.latest===previous)) {
             manual.failure='加密压缩项未通过回放校验';
             return;
@@ -908,13 +1074,15 @@ export default function astra(pi: ExtensionAPI) {
             return {entries:[...e.entries,{type:'context_edit',targetId:entry,replacement:null}],continue:true};
         }
         const task=run?.native;
-        if (task?.retryEntry && e.outcome==='error' && !task.controller.signal.aborted && !e.continue &&
+        const retry=task?.retryEntry || run?.effortRetryEntry;
+        if (retry && e.outcome==='error' && !task?.controller.signal.aborted && !ctx.signal?.aborted && !e.continue &&
             target(ctx.model) && !ctx.hasPendingMessages() && !e.context.pendingMessages.length &&
-            e.context.contextEntries.findLast(x=>x.messages.length)?.sourceEntry.id===task.retryEntry) {
+            e.context.contextEntries.findLast(x=>x.messages.length)?.sourceEntry.id===retry) {
             // Reissue the same input. Drop only the rejected, empty assistant attempt
             // from the projection, not its raw audit entry or any prior tool result.
-            const id=task.retryEntry;task.retryEntry='';
-            return {entries:[...e.entries,{type:'context_edit',targetId:id,replacement:null}],continue:true};
+            if (task) task.retryEntry='';
+            if (run) run.effortRetryEntry=undefined;
+            return {entries:[...e.entries,{type:'context_edit',targetId:retry,replacement:null}],continue:true};
         }
         // An assistant-final context cannot continue *until* our custom_message is committed.
         // Pi validates canContinue on the rebuilt projection after this hook returns.
@@ -946,6 +1114,20 @@ export default function astra(pi: ExtensionAPI) {
                 closeBookmark(ctx);
             } else if (run.user) {
                 save(ctx,'paused');note(ctx,'任务中断，已保留当前分支的进度。核对后用 /persistent resume 继续。','warning');
+            }
+        }
+        if (agents.box) {
+            const used=agents.calls.size,failed=agents.box.failed;
+            const incomplete=agents.box.running || agents.box.mail.length ||
+                [...agents.calls.values()].some(r=>r.mail?.length && !r.accepted);
+            agents.end(!e.aborted && !run.failed);
+            if (used) {
+                if (!e.aborted) note(ctx,'Codex V2：'+agents.status()+(incomplete?' · 存在未收取的结果，已结束子任务。':''),
+                    incomplete || failed ? 'warning':'info');
+                // The socket and any new replay batches can contain task-only
+                // ciphertext. A verified window from before collaboration is still safe.
+                if (replay.latest && !run.hasAgentReplay) transport?.release();
+                else resetCompaction();
             }
         }
         if (run.compactNow) finishCompactNow(ctx);

@@ -131,6 +131,109 @@ test('no retry on disconnect after submission, partial generation, or unclassifi
 });
 
 const ready={type:'siwc.ws.ready',id:'a'.repeat(48)};
+const receipts={only:true,resume:true,uploadProgress:true};
+const progressReady={...ready,upload_progress:true};
+const progress=(bytes,complete=false)=>({type:'siwc.ws.upload',bytes,complete});
+const wireBytes=f=>Buffer.byteLength(JSON.stringify(f.calls.at(-1)));
+
+test('confirmed UTF-8 upload progress can outlast the response timeout, then gets a fresh idle budget',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const f=fixture(receipts);
+    const p=f.request({...base,input:[{role:'user',content:'图🖼'+'x'.repeat(8_300_000)}]});
+    await Promise.resolve();
+    const ws=f.connections[0];
+    assert.deepEqual(f.calls,[{type:'siwc.ws.prepare',upload_progress:true}]);
+    ws.emit(progressReady);
+    const total=wireBytes(f);
+    assert.match(f.labels.at(-1),/全量上传 0\.0\/8\.3 MB/);
+    for(let i=1;i<=8;i++) {
+        t.mock.timers.tick(40_000);
+        ws.emit(progress(i*725000));
+    }
+    assert.match(f.labels.at(-1),/5\.8\/8\.3 MB/);
+    ws.emit(progress(total,true));assert.match(f.labels.at(-1),/等待响应/);
+    t.mock.timers.tick(299_999);
+    ws.emit({type:'response.created',response:{id:'r'}});t.mock.timers.tick(299_999);
+    ws.emit(done);
+    const data=await (await p).text();
+    assert.doesNotMatch(data,/siwc\.ws\.upload/);
+    assert.equal(data.match(/data: /g).length,2);
+    assert.equal(f.tr.stats.reconnect,0);assert.deepEqual(f.fallback,[]);f.tr.dispose();
+});
+
+test('gateway upload rejection explicitly permits bounded WS-only retries with a visible reason',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const f=fixture(receipts), p=f.request(base);await Promise.resolve();
+    const reject={type:'siwc.ws.unavailable',reason:'upload_timeout',cause:'idle'};
+    for(const [i,delay] of [2000,4000,8000,0].entries()) {
+        const ws=f.connections.at(-1);ws.emit(progressReady);
+        if(i) assert.match(f.labels.at(-1),new RegExp('重连 '+i+'/3'));
+        ws.emit(progress(10));ws.emit(reject);
+        assert.match(f.labels.at(-1),/上传停滞超时/);
+        if(delay) {t.mock.timers.tick(delay);await Promise.resolve();}
+    }
+    const res=await p;
+    assert.equal(res.status,400);assert.match(await res.text(),/上传停滞超时，重连次数已用尽/);
+    assert.equal(f.tr.stats.uploadTimeouts,4);assert.equal(f.tr.stats.full,4);
+    assert.equal(f.connections.length,4);assert.deepEqual(f.fallback,[]);f.tr.dispose();
+});
+
+test('a local upload or first-event deadline can only resume from offset zero, never recreate',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    for(const phase of ['stall','absolute','response']) {
+        const f=fixture({...receipts,only:false}),p=f.request(base);await Promise.resolve();
+        const ws=f.connections[0];ws.emit(progressReady);ws.emit(progress(1));
+        if(phase==='response') {
+            ws.emit(progress(wireBytes(f),true));t.mock.timers.tick(300000);
+            assert.match(f.labels.at(-1),/等待上游首帧超时/);
+        } else if(phase==='absolute') {
+            for(let i=2;i<=23;i++) {t.mock.timers.tick(40000);ws.emit(progress(i));}
+            t.mock.timers.tick(35000);assert.match(f.labels.at(-1),/上传达到总时限/);
+        } else {
+            t.mock.timers.tick(45000);assert.match(f.labels.at(-1),/上传进度超时/);
+        }
+        t.mock.timers.tick(2000);await Promise.resolve();
+        assert.deepEqual(f.calls.at(-1),{type:'siwc.ws.resume',id:ready.id,offset:0});
+        f.connections[1].emit({type:'siwc.ws.unknown',reason:phase==='response'?'upstream_timeout':undefined});
+        const res=await p;assert.equal(res.status,400);
+        assert.match(await res.text(),phase==='response'?/首帧超时/:/结果未知/);
+        assert.equal(f.calls.filter(c=>c.type==='response.create').length,1);
+        assert.deepEqual(f.fallback,[]);f.tr.dispose();
+    }
+});
+
+test('unnegotiated, inconsistent or duplicate upload receipts fail closed, and Esc cancels upload',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    for(const mode of ['legacy','duplicate','premature','overflow','partialStream','abort']) {
+        const f=fixture(receipts), ac=new AbortController(), p=f.request(base,{},ac.signal);
+        await Promise.resolve();
+        const ws=f.connections[0];ws.emit(mode==='legacy'?ready:progressReady);
+        if(mode==='abort') {
+            ws.emit(progress(2));ac.abort();await assert.rejects(p,{name:'AbortError'});
+        } else if(mode==='partialStream') {
+            ws.emit(progress(wireBytes(f),true));ws.emit({type:'response.created',response:{id:'r'}});
+            ws.emit(progress(2));await assert.rejects((await p).text(),/上传回执异常/);
+        } else {
+            if(mode==='duplicate') ws.emit(progress(2));
+            ws.emit(progress(mode==='overflow'?wireBytes(f)+1:2,mode==='premature'));
+            assert.match(await (await p).text(),/上传回执异常/);
+        }
+        t.mock.timers.tick(1_000_000);
+        assert.equal(f.connections.length,1);assert.deepEqual(f.fallback,[]);assert(!f.tr.busy);f.tr.dispose();
+    }
+});
+
+test('HTTP fallback still times out waiting for headers but not while reading SSE',async t=>{
+    t.mock.timers.enable({apis:['setTimeout']});
+    const f=fixture({uploadProgress:true,resume:true});
+    const request=fetcher=>f.tr.send(url,{method:'POST',body:'{}'},fetcher,url,undefined,120);
+    const p=request((url,{signal})=>new Promise((resolve,reject)=>
+        signal.addEventListener('abort',()=>reject(signal.reason),{once:true})));
+    t.mock.timers.tick(120);await assert.rejects(p,{name:'AbortError'});
+    let signal;
+    await request((url,init)=>{signal=init.signal;return new Response('ok');});
+    t.mock.timers.tick(1000);assert(!signal.aborted);f.tr.dispose();
+});
 
 test('WS Only refuses unsupported bodies, scopes and concurrent calls without touching fetch',async()=>{
     const f=fixture({only:true});

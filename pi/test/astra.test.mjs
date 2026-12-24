@@ -254,10 +254,14 @@ test('client clock rejects conflicts, missing tools and invalid budgets without 
     }
 });
 
-test('local Ultra requires the existing active tool; it never changes wire effort',async()=>{
-    const h=harness();h.active.pop();await h.cmd('ultra','on');assert.deepEqual(await h.begin(),{});
-    h.active.push('subagent');await h.cmd('ultra','on');assert.match((await h.begin()).content,/subagent/);
-    assert.equal(h.request(),undefined);h.emit('session_shutdown');assert.deepEqual(await h.begin(),{});
+test('an active subagent does not inject delegation instructions into ordinary or goal tasks',async()=>{
+    const h=harness();assert(h.active.includes('subagent'));
+    assert.deepEqual(await h.begin(),{});
+    await h.cmd('goal','check');
+    const goal=await h.begin('check');
+    assert.match(goal.content,/CONTINUE/);
+    assert.doesNotMatch(goal.content,/subagent|delegat/i);
+    assert.equal(h.request(),undefined);
 });
 
 test('media is explicit, signature checked, original image bytes bypass Pi resizing, PNG save is exclusive',async()=>{

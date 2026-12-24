@@ -66,7 +66,7 @@ API 请求使用 `Authorization: Bearer <网关密钥>`。这不是 OpenAI 官�
 
 - **日、周、月**：按响应完成时的北京时间（UTC+8）归属，零点换日，周一开始新的一周，每月 1 日开始新的一月。各保留本期和上期，重启保留。旧版累计只在能确定全部用量都属于本期时计入该期；不能拆分的历史不作估算。页面会标注实际统计起点，未覆盖的时段不代表用量为零。
 - **累计**：从启用统计后的首个响应开始，重启保留。累计和日历统计只将分组计数和时间范围写入数据目录的 `token_usage.json`，不记录提示词、会话标识、响应正文或凭证。删除账号后保留匿名合计，复用本地账号 ID 不继承原用量。文件读写异常会在管理页提示；启动时文件不可读则只在内存统计，不覆盖原文件。
-- **近 5 小时**：本进程最近 300 个分钟桶，重启清零。同号续轮、换号后首轮按同一会话和模型的相邻完成响应判断；首次、无会话、独立压缩及历史已淘汰归入无对照。只保留有限的常见模型标识，其余归入其他模型。
+- **近 5 小时**：本进程最近 300 个分钟桶，重启清零。同号续轮、换号后首轮按同一会话和模型的相邻完成响应判断；首次、无会话、WS 预热、独立压缩及历史已淘汰归入无对照。只保留有限的常见模型标识，其余归入其他模型。
 - **总 Token** = 输入 + 输出。命中缓存是输入的子集，推理是输出的子集，均不重复相加。按上游终态统计 Chat、Responses、独立压缩和 WS（含 incomplete），失败或未取得结果不计入。明细不全时优先用有效的上游总数，否则只加已知部分；无用量的响应只计次数，缺失值显示为「—」而非 0。统计不是账单，也不能反推订阅剩余额度。
 - **缓存命中率** = `Σcached_tokens / Σmeasured_input_tokens`，只用上游提供有效缓存明细的输入进行加权。例：某次输入 1000、命中 800，另一次输入 500 但无明细，命中率是 80%，未缓存输入 200，未知输入 500。按响应分类时，读取至少 1 个缓存 token 算有命中，明确为 0 算零命中，缺报单列。WS 增量节省上传，不代表只消耗新增 token。
 
@@ -81,12 +81,19 @@ API 请求使用 `Authorization: Bearer <网关密钥>`。这不是 OpenAI 官�
 - 两窗口分别对有效快照等权平均，含冷却、停用账号，不是可共享的总额。按上游窗口时长识别周额度；过了重置时间或两次探测间隔的数值不计入。未提供、探测失败和真实的 0% 分开显示。百分比有取整，能否继续用还看上游的明确限制。
 - Pi 的 Fast 请求发送 `service_tier=priority`。网关对比请求与终态回报，缺报不推定为 Fast。`priority → default` 表示上游回报标准档，不是双倍扣额的证据。实际倍率看[订阅档位说明](https://learn.chatgpt.com/docs/pricing#speed-multipliers)，不要用公开 API 价格反推订阅百分比。
 
+### Codex CLI 与 WebSocket
+
+[Codex CLI 0.180.0 的 Astra 接入与验收](docs/websocket.md#codex-cli)：使用 Responses、自定义提供商和 CLI 自带模型目录。网关支持空预热、增量工具续轮、V2 并行连接和内联压缩。V2 的父子请求都要指定 `X-SIWC-Upstream: codex`。预热单列为「WS 预热」；首份完整输入即使带预热响应 ID 仍计「WS 全量」。不要只凭任务成功判断用了增量，CLI 可能回退 HTTP。
+
 ### Pi 与会话路由
+
+[Codex V2 原生多智能体](docs/astra-native.md#codex-v2-原生多智能体)：在 Pi 的 GPT-6.3 Astra 会话中执行一次 `/astra-agents on`，模式将保存并在可信会话的首次普通任务或手动压缩前恢复，支持 pi-sync 3.1.4 跨机同步。主模型保留 Pi 档位，自主决定是否分工，并可给每个子代理单独选档；未指定时跟随直接父级。共享工作区和 Pi 已开放的终端权限；`/astra-agents readonly` 只读审查，`/astra-agents off` 恢复通用工具。仅走 Codex，不是服务端托管的 `multi_agent` 参数。
 
 [Pi Computer Use](docs/computer-use.md)：在本机选择一个隔离浏览器或 Windows 窗口；支持 Pi 工具循环、原图反馈及显式 Responses `computer` 子任务。无需在网关主机开放桌面控制端口。
 
 可选的 [Astra 扩展与验证指南](docs/astra-native.md) 包含本地续跑、实验性原生推理、媒体输入、托管工具、按通道探测和回滚说明。扩展默认不改变推理档位。要禁止 Astra 推理回退 HTTP，可用 `/astra-ws only` 或个人配置 `"ws": "only"`；[断线续收与原请求重试的条件和额度影响](docs/websocket.md#ws-断线续收与原请求重试)。部署前请阅读[离线审计报告](docs/astra-audit.md)。
 
+- Pi 遇到 429 后可能从增量改为全量上传。页脚显示网关实收进度和重试原因，`/astra-ws status` 查看最近异常。[大上下文上传与超时](docs/websocket.md#大上下文上传与超时)说明上传和等待模型响应的独立时限。
 - 三个推理端点均支持 `X-SIWC-Upstream: codex` 或 `siwc`；省略时保持原路由。指定后只在该类型内选账号，首次指定时优先复用兼容且健康的自动绑定，后续使用独立会话绑定，**不是锁定到某一个账号**。未知或重复值返回 400。该头不转发给上游。
 - 探测工具另带 `X-SIWC-Single-Attempt: 1`：只允许明确指定通道的非流式 Responses，不绑定会话，不做上游重试或换号重放。此限制不是普通 Pi 会话的重试策略。
 
@@ -129,7 +136,7 @@ Pi 自定义提供商的 `baseUrl` 应以 `/v1` 结尾。对支持推理的 GPT 
 `/v1/responses` 和 `/v1/chat/completions` 按 HTTP `Content-Length` 计整包（含 Base64 图片、历史文本、推理项、工具等），不按图片张数或 token 数裁剪。其他 POST 保持 20 MiB 上限。网关在内存中解析并重新编码 JSON，并发大请求的内存开销可能远超包体，不建议默认设为 `0`。
 
 - 本地超限返回 `413`（`gateway body too large`，含字节数和上限），不会转发。上游 HTTP `413` 返回 `upstream_error`，不会换账号重发或触发冷却。遇到上游超限需缩小图片或压缩历史。
-- [公开视觉 API](https://developers.openai.com/api/docs/guides/images-vision)的请求限制不保证适用于 Codex 通道。默认仍是普通 HTTP JSON，不是 [zstd 压缩请求](https://developers.openai.com/api/docs/guides/production-best-practices)。WebSocket 仅在网关和 Pi 两端显式开启后使用。
+- [公开视觉 API](https://developers.openai.com/api/docs/guides/images-vision)的请求限制不保证适用于 Codex 通道。默认仍是普通 HTTP JSON，不是 [zstd 压缩请求](https://developers.openai.com/api/docs/guides/production-best-practices)。WebSocket 仅在网关和对应客户端两端显式开启后使用。
 
 ### 可选代理
 

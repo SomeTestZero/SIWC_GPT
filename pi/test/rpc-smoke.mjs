@@ -49,7 +49,9 @@ let child;
 try {
     server.listen(0,'127.0.0.1'); await once(server,'listening');
     const wsPort=Number(process.env.SIWC_WS_TEST_PORT);
-    const wsOnly=wsPort && process.env.SIWC_WS_TEST_ONLY==='1';
+    const wsUpload=wsPort && process.env.SIWC_WS_TEST_UPLOAD==='1';
+    const wsOnly=wsUpload || (wsPort && process.env.SIWC_WS_TEST_ONLY==='1');
+    const statuses=[];
     const wsRetry=wsPort && process.env.SIWC_WS_TEST_RETRY==='1';
     const wsClock=wsPort && process.env.SIWC_WS_TEST_CLIENT==='1';
     const wsInterrupt=wsPort && process.env.SIWC_WS_TEST_INTERRUPT==='1';
@@ -58,7 +60,8 @@ try {
     const model={id:MODEL,reasoning:true,contextWindow:872000,maxTokens:128000,input:['text','image'],
         thinkingLevelMap:{off:null,max:'max'},compat:{supportsDeveloperRole:false,supportsStrictMode:false}};
     await writeFile(join(tmp,'models.json'),JSON.stringify({providers:{[PROVIDER]:{api:API,apiKey:wsPort?'test':'fixture',baseUrl,models:[model]}}}));
-    const retry=wsRetry || wsClock || wsInterrupt ? {enabled:true,baseDelayMs:10} : {enabled:false};
+    const retry=wsRetry || wsClock || wsInterrupt || wsUpload ? {enabled:true,baseDelayMs:10} : {enabled:false};
+    if (wsUpload) retry.provider={timeoutMs:750};
     await writeFile(join(tmp,'settings.json'),JSON.stringify({retry,defaultThinkingLevel:'max'}));
     await writeFile(join(tmp,'siwc-astra.json'),JSON.stringify({ws:wsOnly?'only':true,fast:true,compact:wsPort?'off':'codex'}));
     await writeFile(join(tmp,'note.txt'),'offline');
@@ -66,13 +69,13 @@ try {
     // Mirror a global installation inside the isolated agent directory. Do not discover user packages.
     const extensionDir=join(tmp,'extensions','siwc-astra');
     await mkdir(extensionDir,{recursive:true});
-    for (const name of ['index.ts','protocol.mjs','media.mjs','transport.mjs','native.mjs','tools.mjs','patch.mjs']) {
+    for (const name of ['index.ts','protocol.mjs','media.mjs','transport.mjs','native.mjs','tools.mjs','patch.mjs','agents.mjs','team.mjs','worker.mjs']) {
         await copyFile(join(dirname(resolve(extension)),name),join(extensionDir,name));
     }
     const env={HOME:tmp,USERPROFILE:tmp,TEMP:tmp,TMP:tmp,PI_CODING_AGENT_DIR:tmp,PI_OFFLINE:'1'};
     for(const name of ['SystemRoot','SYSTEMROOT','PATH','PATHEXT','ComSpec','LANG','WINDIR']) if(process.env[name]) env[name]=process.env[name];
     child=spawn(process.execPath,[resolve(cli),'--offline','--agent-dir',tmp,'--mode','rpc','--no-session',
-        '--no-prompt-templates','--no-context-files','--no-skills','--no-themes',
+        '--no-approve','--no-prompt-templates','--no-context-files','--no-skills','--no-themes',
         '--provider',PROVIDER,'--model',MODEL,'--tools',wsPort && !wsClock?'read':'+read,-write,-edit,-bash'],{cwd:tmp,env,stdio:'pipe'});
     const lines=createInterface({input:child.stdout});
     child.stderr.on('data',b=>process.stderr.write(b));
@@ -86,7 +89,7 @@ try {
             hook().catch(err=>errors.push(err.message));
         }
         if (e.type==='message_end' && e.message?.stopReason==='error') {
-            if ((wsRetry || wsClock) && /429/.test(e.message.errorMessage)) rejections.push(e.message.errorMessage);
+            if ((wsRetry || wsClock || wsUpload) && /429/.test(e.message.errorMessage)) rejections.push(e.message.errorMessage);
             else if (wsRetry && /siwc_ws_busy/.test(e.message.errorMessage)) startedFailures.push(e.message.errorMessage);
             else if (wsInterrupt && /WS 上游响应流已中断/.test(e.message.errorMessage)) startedFailures.push(e.message.errorMessage);
             else errors.push(e.message.errorMessage);
@@ -95,6 +98,8 @@ try {
         if (e.type==='auto_retry_end') outcomes.push(e.success);
         if (e.type==='tool_execution_start') executions.push(e.toolName);
         if(e.type==='extension_ui_request' && e.method==='notify') ui.push(e.message);
+        if(wsUpload && e.type==='extension_ui_request' && e.method==='setStatus' && e.statusKey==='siwc-astra')
+            statuses.push(e.statusText || '');
         if(e.type==='extension_ui_request' && e.method==='confirm') child.stdin.write(JSON.stringify({type:'extension_ui_response',id:e.id,confirmed:true})+'\n');
         if(e.type==='response') pending.get(e.id)?.(e);
         if(e.type==='agent_settled') pending.get('settle')?.(e);
@@ -111,18 +116,29 @@ try {
     }
     const cmd=msg=>rpc('prompt',msg),ask=msg=>rpc('prompt',msg,true);
     const {commands}=await rpc('get_commands');
-    for (const name of ['persistent','goal','fast','ultra','vision','verbosity','astra-route','astra-reset',
+    assert(!commands.some(c=>c.name==='ultra'));
+    for (const name of ['persistent','goal','fast','vision','verbosity','astra-route','astra-agents','astra-reset',
         'astra-media','astra-save-image','capabilities','astra-compact','astra-schema','native-tools','astra-ws','astra-tools']) {
         assert.equal(commands.filter(c=>c.name===name).length,1,'missing or duplicate /'+name);
     }
     await cmd('/capabilities local');
+    assert.doesNotMatch(ui.at(-1),/ultra/i);
     assert(ui.at(-1).includes('WS? · Fast?'),JSON.stringify(ui));
     await cmd('/astra-ws status');
     assert(ui.at(-1).includes('首次请求前'),JSON.stringify(ui));
     assert.equal(handshakes,0,'no network during startup or local status checks');
     await cmd('/astra-compact now');assert.match(ui.at(-1),/没有可压缩/);
     assert.equal(handshakes,0,'empty history should not start a request');
-    if (wsOnly) {
+    if (wsUpload) {
+        await ask('slow full retry '+'图片abc'.repeat(24000));
+        await cmd('/astra-ws status');
+        assert.match(ui.at(-1),/WS Only .*全量 2 · 增量 1 · 回退 0 .*网关上传回执 .*最近异常：上游限流/);
+        assert(statuses.some(s=>/全量上传 [1-9].*KB.*限流后重试 1/.test(s)),JSON.stringify(statuses));
+        assert(statuses.some(s=>s.includes('等待响应')));
+        assert.deepEqual(executions,['read']);assert.deepEqual(attempts,[[1,3]]);
+        assert.deepEqual(outcomes,[true]);assert.equal(rejections.length,1);
+        console.log('PASS: WS Only slow full upload outlasts SDK header timeout after a 429; one tool execution');
+    } else if (wsOnly) {
         await cmd('/astra-ws status');assert.match(ui.at(-1),/WS Only/);
         await ask('recover tool response');await ask('recover lost reference');await ask('new delta');
         await cmd('/astra-ws status');
@@ -157,7 +173,8 @@ try {
         assert.deepEqual(attempts,budget);assert.deepEqual(outcomes,[true]);
         assert.equal(rejections.length,3);assert.deepEqual(executions,['read']);
         await ask('warm follow-up');await cmd('/astra-ws status');
-        assert(ui.some(msg=>msg.includes('增量 2') && msg.includes('全量 4') && msg.includes('回退 0')),JSON.stringify(ui));
+        const status=ui.pop(); // requested diagnostics, not an unsolicited rate-limit notification
+        assert.match(status,/全量 4 · 增量 2 · 回退 0 .*最近异常：上游限流（429）/);
         await ask('exhaust the retry budget');
         assert.deepEqual(attempts,[...budget,...budget]);assert.deepEqual(outcomes,[true,false]);
         assert.deepEqual(executions,['read']);assert.equal(rejections.length,7);
@@ -187,7 +204,7 @@ try {
     const preferences=join(tmp,'siwc-astra.json');
     const prefs=async()=>JSON.parse(await readFile(preferences,'utf8'));
     // Each command must preserve independent edits made since session start.
-    const shared={ws:true,fast:true,compact:'codex',extra:{local:true}};
+    const shared={ws:true,fast:true,compact:'codex',agentMode:'on',extra:{local:true}};
     await writeFile(preferences,'\uFEFF'+JSON.stringify(shared));
     await cmd('/astra-ws off');await cmd('/fast off');
     assert.match(ui.at(-1),/已保存/);
@@ -200,6 +217,8 @@ try {
     assert.equal(requests[0].body.reasoning.effort,'max');assert.equal(requests[0].body.service_tier,undefined);
     await cmd('/astra-reset');assert(!ui.at(-1).includes('Fast?'));
     await rpc('new_session');
+    await cmd('/astra-agents status');assert.match(ui.at(-1),/关闭.*默认 on/);
+    assert.equal(handshakes,0,'untrusted projects do not activate a shared development mode');
     await cmd('/fast status');assert.match(ui.at(-1),/请求：关.*默认：关/);
     await cmd('/fast on');assert.deepEqual(await prefs(),{...shared,ws:false});
     await cmd('/astra-reset');assert(!ui.at(-1).includes('WS?'));

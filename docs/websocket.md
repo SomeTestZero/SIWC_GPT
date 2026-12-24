@@ -1,6 +1,53 @@
 # WebSocket 传输与 SIWC 缓存对照
 
-## 使用
+## Codex CLI
+
+以官方 **Codex CLI 0.180.0**、`gpt-6.3-astra` 和自定义 Responses 提供商为基准。先确认网关启用了 WS，且 `siwc_gateway.py`、`siwc_ws.py` 已一起更新。旧网关即使声明 `websocket_delta:true`，也可能不识别预热或按轮变化的元数据。只切客户端不能修复旧网关。
+
+合并到 CLI 用户配置 `~/.codex/config.toml`（示例为本机网关，不要把密钥写进项目）。已有提供商只需合并对应字段，保留原有鉴权方式：
+
+```toml
+model = "gpt-6.3-astra"
+model_provider = "siwc"
+# model_catalog_json = "/absolute/path/to/codex-models.json"
+
+[model_providers.siwc]
+name = "SIWC Gateway"
+base_url = "http://127.0.0.1:8318/v1"
+wire_api = "responses"
+env_key = "SIWC_GATEWAY_KEY"
+http_headers = { "X-SIWC-Upstream" = "codex" }
+supports_websockets = true
+
+[model_providers.siwc.capabilities]
+remote_compaction = "v2"
+```
+
+- `/v1/models` 是 OpenAI 通用格式，不能替代 Codex 完整模型目录。如果 CLI 报目录解码错误，将 `codex debug models --bundled` 的原始 JSON 输出保存到用户目录，按上例设置 `model_catalog_json` 绝对路径。升级 CLI 时重新导出，不手写模型能力。
+- 需要 V2 时用提供商级 `X-SIWC-Upstream: codex` 限定主、子请求；不要把 `agent_message` 重放到 SIWC 账号。`codex exec --effort persistent` 是客户端计时，和公开托管 `clock` 不是同一协议。`ultra` 在本版 Astra 上实际请求 `xhigh`，不保证每一题都会分工。
+- 预热：只在新连接首帧接受 `response.create` + `generate:false` + `input:[]`，原样转发非生成标记，使用上游真实完成 ID。预热可能上报用量，计为「WS 预热」，不参与会话续轮对照。首份提示即使引用预热 ID 也计为「WS 全量」；检查真正工具续轮要看「WS 增量」且没有 HTTP 回退，不能只看连接 101、`previous_response_id` 或最终答案。
+- 增量：忽略 JSON 对象键顺序、每次发送的时间戳、链路跟踪、轮次标识、已识别的轮次遥测和 `stream_options` 的差异，仅用于比较，不删改转发信息。仍校验同连接上次成功响应 ID、会话、线程、模型、推理档位、顶层工具及其他未豁免设置。数组顺序有意义；`additional_tools`、`agent_message`、`compaction_trigger` 可随 `input` 增量传递。切档或压缩后窗口变化由客户端重发全量，网关不拼历史。
+- V2 多连接：官方父子线程可以共用缓存键和同一健康账号，各连接的响应 ID、上游连接和在途计数独立。共享绑定不会把换号权交给旧请求；账号或凭据变化、会话绑定被淘汰或过期后，不能再靠相同缓存键恢复旧增量。
+- 中止与重试：仅原连接可对正在生成的响应发 `response.interrupt`，核对 `response_id` 和 `discard_partial_items`，转发真实确认。Pi 的 `siwc.ws.prepare/resume` 是单独协议，不向 Codex 注入。上游拒绝返回脱敏错误；只有生成前明确拒绝才转达失效引用或连接到期的重试码。网关不会重放推理。CLI 有自己的重连和 HTTP 回退逻辑，`supports_websockets = true` 不等于 Pi 的 WS Only。
+
+对照：[Codex 增量比较](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/client.rs#L525-L603)、[错误帧](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/codex-api/src/endpoint/responses_websocket.rs#L989-L1069)、[中止与确认](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/codex-api/src/endpoint/responses_websocket.rs#L1118-L1224)。网关比客户端更保守：不整体跳过 `client_metadata`，也不放宽访问策略字段。
+
+### 0.180.0 受控验收（2026-12-24）
+
+本机隔离目录运行原版 CLI、本地修改后的网关和临时账号占位；实际 WS 推理经只读测试连接使用已有 Codex 上游，未部署新网关。只用合成任务，拒绝 HTTP 推理 POST。下表为通过样本，**预热 / 全量 / 增量** 按请求实际用途计算，不把预热后的首份输入算作增量。
+
+| 用例 | 预热 / 全量 / 增量 | 结果 |
+| --- | --- | --- |
+| 普通 High、Max 各一次 | 各 1 / 1 / 1 | 本机工具盲读随机码，均正确 |
+| Persistent | 1 / 1 / 1 | 时钟工具结果与最终时间一致 |
+| Ultra 双子代理 | 3 / 3 / 6 | 三条连接，两个文件盲读，收到两份 `FINAL_ANSWER`，汇总正确 |
+| Persistent + V2 | 2 / 2 / 4 | 主代理查询时间，子代理读文件，结果正确 |
+| Persistent + 压缩 | 1 / 2 / 1 | 低阈值触发加密压缩，重建全量后未明传随机码仍能复述；此前一次也完成传输但答案未精确匹配 |
+| app-server 同一线程连续三问 | 1 / 2 / 1 | 第二问增量，第三问由 Low 切 High 后全量 |
+
+这些样本没有 HTTP 推理回退。不是生产部署验收，也不证明 24 小时长跑、跨账号缓存、压缩质量或任意新版本的兼容性。错误、取消、账号淘汰和断线由回环模拟上游覆盖。
+
+## Pi 使用
 
 适用 Pi 1.10.0、Node 24.11.1、`gxy-gpt/gpt-6.3-astra` 的 `openai-responses`。装好 [Astra 扩展](astra-native.md) 后 `/reload`。网关须启用 WS。以下设置命令会自动保存为[个人默认值](astra-native.md#个人默认值)，首次请求前检查网关能力，不在启动时联网。
 
@@ -19,6 +66,18 @@
 先在新会话单独测试，别为测速反复切换已有长会话。`/astra-route siwc` 仅用于明确测试 SIWC，并非开启 WS 的必要条件。若网关未声明 `websocket_delta:true`，`only` 阻止推理并在下次请求重新检查，`on` 则保留 SSE。`WS?` 为待使用、`WS full` 为发送全量、`WS Δ` 为增量。状态统计为本会话本次开关期间累计的 WS 请求体字节（不含握手、帧开销和响应），与对应原 JSON 请求体的估算对照；未将 SSE 回退计入。缓存比例为成功响应中有 `cached_tokens` 及总输入计数的样本加权值。上游没有上报时不冒充 0%。统计字节数不是计费 token，连接复用也不保证命中 Prompt Cache。
 
 `/astra-reset`、切换模型、切分支、重载或结束会话会卸载传输并清空连接状态。回到目标模型时会重新应用个人默认值，已保存的 WS 策略跨复位保留。更换路由、压缩历史会释放连接。`/astra-ws off` 在任务结束后恢复 HTTP 并保存到用户的 `siwc-astra.json`，不修改全局 `settings.json`。不要将 API 改成 `openai-codex-responses`；它要求其他身份和路径。WS 模式复用 Pi 自带的 OpenAI Responses 适配器与认证，仅替换这条会话的底层传输。
+
+## 大上下文上传与超时
+
+限流后新连接不能复用旧的 `previous_response_id`，即使刚才只发了一小段工具结果，重试也可能要上传几 MB 的全量历史。先看 Pi 页脚：
+
+- `WS 全量上传 5.8/8.3 MB · 限流后重试 1`：当前连接上网关确认收到的正文 / 本次实际发送的 UTF-8 正文总量。使用十进制 KB、MB。重连从零上传，不是断点续传。上传回执至多每秒一次，收完立即确认。
+- `WS full · 等待响应` 或 `WS Δ · 等待响应`：网关已收完整个请求，正在等首个模型事件，不表示上游已执行。收到事件后恢复 `WS full` 或 `WS Δ`。
+- `WS 上传停滞超时 · 重连 1/3`：网关明确未提交；`续收` 只查询原请求，不会另发推理。用 `/astra-ws status` 查看回执支持、网关报告的上传超时次数及最近异常。Pi 限流重试、WS 重连和「原请求重试」是三个不同的计数。
+
+**上传和推理分开计时。** 每次上传初始 120 秒，按已收到的正文每 16 KiB 延长 1 秒，最多 15 分钟，仍受连接寿命限制。连续 30 秒无正文进度则停止；Ping、客户端声明的大小和其他连接的流量不续期。网关日志 `WS timeout stage=upload` 的 `cause=idle/limit/age` 分别表示停滞、上传总时限、连接到期。此时换账号不能解决带宽问题。
+
+网关在 `/v1/capabilities` 声明 `features.websocket_upload_progress:true`，扩展通过 `siwc.ws.prepare` / `siwc.ws.ready` 双向确认 `upload_progress:true` 后启用。只在当前连接发送 `siwc.ws.upload`，不转发上游、不纳入续收偏移或模型输出。客户端留出网络余量（45 秒无回执或单次上传达到 15 分 15 秒），本地超时**不证明未提交**。上传完成后才开始 Pi 配置的响应等待（默认 300 秒，后续按事件重置）；Esc 和任务自身的总时限始终有效。旧客户端不会收到新控制帧；旧网关不提供进度，扩展从发送请求时开始等首帧。完整功能需更新两端。
 
 ## WS 断线续收与原请求重试
 
@@ -48,7 +107,7 @@ PYTHONPATH="$PWD/ws-deps" SIWC_WEBSOCKET=1 python3 -B -m unittest -q
 
 ## 传输边界
 
-- 单个 socket 绑定单个会话、路由和账号；不做 `stream_id` 多路复用。一条连接最多同时处理一次 `response.create`。WS 仅支持 Astra 的无状态、非后台生成，`store:false`，不覆盖 Chat、后台任务或独立压缩端点。服务端最多 12 个 WS 连接，空闲 240 秒，最长 40 分钟，单条消息上限取网关限制与 128 MiB 的较小者（网关不限时仍为 128 MiB）。上传允许 120 秒，连续 30 秒没有正文进度则超时；Ping 不续期。客户端在下轮请求前更换已满 39 分钟的连接。
+- 单个 socket 绑定单个会话、路由和账号；不做 `stream_id` 多路复用。一条连接最多同时处理一次 `response.create`。WS 仅支持 Astra 的无状态、非后台生成，`store:false`，不覆盖 Chat、后台任务或独立压缩端点。服务端最多 12 个 WS 连接，空闲 240 秒，最长 40 分钟，单条消息上限取网关限制与 128 MiB 的较小者（网关不限时仍为 128 MiB）。[上传时间随实际进度延长](#大上下文上传与超时)。客户端在下轮请求前更换已满 39 分钟的连接。
 - Pi 本地保留可重放的完整上下文。对输入前缀做 SHA-256 摘要并校验上一轮模型输出和请求选项；只有完全兼容且有新增内容时才带 `previous_response_id`。正常工具回传和用户追问均支持。配置、工具、提示、凭据、会话或路由变化时使用全量或新连接。不把跨账号的响应 ID 当成可用引用。CPU 仍需构建 Pi 的完整请求，本次优化主要针对网络传输。
 - 上游 WS 握手 401 时仅在原账号正常续期后再握手一次；403 不重试。若仍被拒绝，返回 `siwc_ws_auth`，日志仅记录状态码和尝试次数，不转发上游原文。`siwc_ws_rejected` 不是可安全重发的信号。
 - 普通 `on` 模式正常时保持会话绑定和增量传输。网关选择账号、复用连接前都检查冷却和缓存的 Codex 额度。旧连接因账号状态等变化在提交前被网关明确拒绝时，客户端先新建一次 WS，发送完整上下文。新连接不可用或增量引用明确过期且尚无输出时，可回退原始 SSE 全量请求。
@@ -86,12 +145,14 @@ PYTHONPATH="$PWD/ws-deps" SIWC_WEBSOCKET=1 python3 -B -m unittest -q
 
 ```sh
 python -B -m unittest -q
+# 可选：PATH 中有官方 Codex CLI 0.180.0、已安装 requirements-ws.txt；临时配置 + 模拟上游
+python -B tools/siwc_codex_verify.py
 node --experimental-strip-types --test pi/test/astra.test.mjs pi/test/transport.test.mjs
 # PI_TEST_CLI 指向 Pi 的 dist/bundle/cli.js 文件
 node pi/test/rpc-smoke.mjs
 python -B test_siwc_ws.py
 ```
 
-WS 单元测试未安装可选依赖时跳过；最后一条需安装依赖。集成测试使用真实 Pi CLI、临时虚拟配置、回环 WS 网关和模拟上游，验证读取工具结果、用户追问、修改设置、切换路由、缓存统计、自动/手动退出。模拟 5 轮请求均带 `service_tier=priority`，首轮自动启用 WS，随后两轮增量，修改参数和路由时各发送一次全量。另用真实 Pi 和模拟上游验证工具回传遇到连续 3 次首次拒绝后恢复、工具只执行一次、下一轮恢复增量，以及重试用尽和生成开始后拒绝时停止。另覆盖 `only` 禁止 HTTP、两种模式断线续收且工具只执行一次、上下游先后断开时核对重试前后的完整请求相同、二次中断/工具调用/排队消息不再重试、增量引用失效后新 WS 全量恢复、认证拒绝及慢上传。所有测试均不需要生产账号。
+WS 单元测试未安装可选依赖时跳过；最后一条需安装依赖。集成测试使用真实 Pi CLI、临时虚拟配置、回环 WS 网关和模拟上游，验证读取工具结果、用户追问、修改设置、切换路由、缓存统计、自动/手动退出。模拟 5 轮请求均带 `service_tier=priority`，首轮自动启用 WS，随后两轮增量，修改参数和路由时各发送一次全量。另用真实 Pi 和模拟上游验证工具回传遇到连续 3 次首次拒绝后恢复、工具只执行一次、下一轮恢复增量，以及重试用尽和生成开始后拒绝时停止。另覆盖 `only` 禁止 HTTP、两种模式断线续收且工具只执行一次、上下游先后断开时核对重试前后的完整请求相同、二次中断/工具调用/排队消息不再重试、增量引用失效后新 WS 全量恢复、认证拒绝及慢上传。慢上传场景在工具增量被 429 拒绝后，让全量重试的接收暂停时间超过配置的 SDK 超时，检查网关进度、Pi 页脚、仅执行一次工具且不回退 HTTP。所有测试均不需要生产账号。
 
 参考：[WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode)、[Prompt caching](https://developers.openai.com/api/docs/guides/prompt-caching)。

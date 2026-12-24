@@ -77,7 +77,7 @@ Pi Responses 将上游 `input_tokens` 拆成 `input + cacheRead + cacheWrite`。
 | 长上下文与压缩 | 目录常规 272k、最大 872k；Pi 配 872k / 128k 输出上限。316 个成功输入超过 272k，峰值 483,472，未证实 872k 极限。`/astra-compact` 注入阈值、回放额外项；网关另有 `/responses/compact`。 | Pi `/compact` 仍是独立摘要，不是原生压缩。补压缩前后任务一致性、实际出站字节、Pi 上下文估计、断线恢复和避免双重压缩的验证。不能直接丢掉原历史。 |
 | Fast | 已请求 `priority`；[早期两路 HTTP 抽检](astra-audit.md)都回 `default`。没有足够 WS 实际档位数据。 | 新会话默认先关闭；要比较就同通道、同负载，记录请求/回报档位、首 token 与完成时间。不要在长会话中来回开关。 |
 | Persistent、Goal | 已有 `clock` + deadline 请求、事件回放和校验；早期双路均 400。`/goal`、`/persistent agent` 是本地有界续跑，非后台常驻。 | 保留实验开关。分离字段、路由与身份，看到真正的 `reasoning_deadline` 并完成一次工具续接才升级结论。 |
-| Ultra / 多代理 / 异步 | `/ultra` 只是 Pi subagent 委派提示。没有原生多代理协商、子任务事件分发、异步问答和客户端结果回传。Pi `codemode` 不等于上游托管运行时。 | 先把本地委派数量、预算、取消做成硬约束。原生多代理需单独验证 beta、并发工具归属与审批，不要只发 `effort:ultra`。 |
+| Ultra / 多代理 / 异步 | `ultra` 仅为目录声明。后续扩展加入了 [Codex V2 客户端协作](astra-native.md#codex-v2-原生多智能体)，与通用 Pi `subagent` 分开；不是服务端托管。 | 分别验证加密任务、`agent_message` 结果及主响应终态；不要用 `effort:ultra` 代替。 |
 | 严格输出、图像、音频、视频 | 早期严格 JSON 样例两路通过，不等于严格函数调用；Pi 默认只声明文本和图片。原图与 verbosity 曾获两路 200；音频 Codex 200、SIWC 400；视频只引用已有服务端文件 ID。 | 用合成可评分任务验证内容。若视频是常用需求，优先研究客户端 `video_read` 分段读取；文件上传、容器、向量库先做账号绑定与生命周期。 |
 | 其他托管工具 | 已能声明 web、image、code、files，部分输出仅内存回放；没有足够生产执行证据。原生文献检索、Computer Use、程序化工具、WS 多路复用/原生 steering、后台查询取消均非当前完整路径。 | 按需求单项验证返回事件、真实产物、引用与跨轮恢复。不要以 HTTP 200 或本地同名工具作为成功标准。 |
 

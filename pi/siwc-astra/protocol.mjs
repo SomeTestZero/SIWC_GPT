@@ -6,7 +6,7 @@ export const API = 'openai-responses';
 export const PROVIDER = 'gxy-gpt';
 export const target = m => m?.provider === PROVIDER && m.api === API && m.id === MODEL;
 /** @typedef {{mode:'auto',threshold?:never} | {mode:'codex'|'fixed',threshold:number}} Compaction */
-export const defaults = () => ({ route: 'auto', fast: false, ultra: false, verbosity: 'auto',
+export const defaults = () => ({ route: 'auto', fast: false, verbosity: 'auto',
     vision: 'original', tools: [], compaction: /** @type {Compaction|null} */ (null), developer: false, strict: false });
 
 const timing = new Set(['reasoning_deadline', 'current_time_reminder', 'clock_call', 'clock_call_output']);

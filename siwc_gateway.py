@@ -299,6 +299,8 @@ class SessionRoute:
     last_used: float = 0
     upstream: str | None = None
     single_attempt: bool = False
+    # Concurrent Codex threads may share a cache key, but not a response chain.
+    lease: object | None = field(default=None, repr=False, compare=False)
 
     @property
     def digest(self):
@@ -579,8 +581,8 @@ class UsageWindow:
         # Compare completed turns, not reservations: a 429 may already have re-bound
         # the route, and a WS connection reuses its reservation for many turns.
         group = "other"
-        if (not removed and session and session.digest and path != "compact" and isinstance(model, str)
-                and 0 < len(model) <= 256):
+        if (not removed and session and session.digest and path not in ("compact", "ws_warmup")
+                and isinstance(model, str) and 0 < len(model) <= 256):
             key = (session.digest, model)
             previous = self.previous.pop(key, None)
             if previous:
@@ -699,7 +701,13 @@ class SessionRoutes:
         self.usage = UsageWindow(capacity)
 
     def owns(self, route):
+        # Only the latest reservation may initiate a failover.
         return self.bindings.get(route.key) is route
+
+    def same_binding(self, route):
+        current = self.bindings.get(route.key)
+        return (current is not None and route.lease is not None and current.lease is route.lease
+                and current.account_id == route.account_id)
 
     def forget_account(self, acct_id):
         self.usage.forget_account(acct_id)
@@ -707,6 +715,10 @@ class SessionRoutes:
             del self.bindings[key]
 
     def bind(self, route, acct_id):
+        # Changing account, eviction or expiry permanently retires old sockets,
+        # even if a later request selects the original account again.
+        current = self.bindings.get(route.key)
+        route.lease = current.lease if current and current.account_id == acct_id else object()
         route.account_id = acct_id
         route.last_used = time.monotonic()
         self.bindings[route.key] = route
@@ -720,8 +732,9 @@ class SessionRoutes:
         self.in_flight[key] += delta
         if not self.in_flight[key]:
             del self.in_flight[key]
-        if route and self.owns(route) and route.account_id == acct_id:
-            self.bind(route, acct_id)
+        if route and self.same_binding(route) and route.account_id == acct_id:
+            # A sibling may refresh activity, never take over the newer reservation.
+            self.bind(self.bindings[route.key], acct_id)
 
     def loads(self):
         tick = time.monotonic()
@@ -2255,8 +2268,8 @@ function renderUsage(){
     tile("缓存命中率",cachePct(all),"命中输入 "+fmtNum(all.cached_tokens));
 
   const names={same:"同号续轮",switched:"换号后首轮",other:"无对照",hit:"有命中",miss:"零命中",unknown:"无有效缓存明细",
-    responses:"Responses HTTP",chat:"Chat HTTP",compact:"压缩",ws_full:"WS 全量",ws_delta:"WS 增量",codex:"Codex",siwc:"SIWC"};
-  const hints={accounts:"点击账号跳转到管理卡片",overall:"同一会话、同一模型的相邻完成响应。首次、无会话及独立压缩归入无对照。",
+    responses:"Responses HTTP",chat:"Chat HTTP",compact:"压缩",ws_warmup:"WS 预热",ws_full:"WS 全量",ws_delta:"WS 增量",codex:"Codex",siwc:"SIWC"};
+  const hints={accounts:"点击账号跳转到管理卡片",overall:"同一会话、同一模型的相邻完成响应。首次、无会话、WS 预热及独立压缩归入无对照。",
     tiers:"请求 → 上游回报 · priority 为 Fast，default 为标准档",cache:"按每次响应是否读取缓存分组，缺报不算零命中。"};
   $("usage-hint").textContent=hints[group]||"";
   $("usage-label").textContent=$("usage-group").selectedOptions[0].text;
@@ -2851,6 +2864,7 @@ def capabilities(model):
             "features": {"route_selection": True, "compact": True, "single_attempt": True,
                          "websocket_delta": WS is not None,
                          "websocket_resume": hasattr(WS, "Recovery"),
+                         "websocket_upload_progress": hasattr(WS, "UPLOAD_PROGRESS"),
                          "websocket_upstream_interrupt": hasattr(WS, "UPSTREAM_INTERRUPTED")}}
 
 

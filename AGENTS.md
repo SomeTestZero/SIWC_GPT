@@ -17,6 +17,8 @@ SIWC Gateway 把自用的 SIWC / Codex OAuth 账号接入 OpenAI 兼容 API；�
 
 - `README.md` — 启动、账号接入与配置。多图请求遇 HTTP 413 时先看「图片与请求体积」区分本地和上游超限，不能靠切换账号解决。
 - `docs/account-automation.md` — 批量加账号自动化（SIWC/Codex）与上游提示词缓存结论。
+- `docs/astra-native.md` — `/astra-agents` 用 Codex V2 客户端协议；两路目录都可能标 v2，但 SIWC 拒绝 `agent_message`，历史重放也失败。主、子请求都须限定 Codex；不要用 `multi_agent` 参数或提示词替代。`spawn_agent.reasoning_effort` 只能声明为可选字符串，`enum` 会被上游拒绝，取值在本地校验。
+- `docs/websocket.md` — 官方 CLI 的 `generate:false` 空预热不能当成生成，首份全量提示也可能带预热 ID。增量只排除已知传输遥测；V2 父子连接可能共用缓存键，不能混用响应 ID 或让旧连接覆盖新绑定。改协议后用 `tools/siwc_codex_verify.py` 对照真实 CLI（离线模拟上游），不要把 HTTP 回退当成 WS 通过。
 - `deploy/systemd/` — 新部署可用的通用服务模板。
 
 - 上游若也有 AGENTS.md，同步后用 `git log <旧基线>..<上游分支> -- AGENTS.md` 审阅改动，有价值的融进来，其余丢弃；解冲突保留本地结构。

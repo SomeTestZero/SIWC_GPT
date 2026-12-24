@@ -70,6 +70,7 @@ class Provider:
         self.events = {}
         self.break_after_send = False
         self.drop_after_events = {}
+        self.wait_for_interrupt = False
         self.disconnected = threading.Event()
 
     def connect(self, base, headers):
@@ -106,7 +107,7 @@ class Provider:
                 if n in self.drop_after_events:
                     close_code = self.drop_after_events[n]
                     return
-                if last in transport.TERMINAL:
+                if self.wait_for_interrupt or last in transport.TERMINAL:
                     # Drain the pong and wait for gateway close, not a TCP reset.
                     continue
                 rid = 'resp_' + str(n)
@@ -211,6 +212,160 @@ class WebSocketTests(unittest.TestCase):
         self.assertEqual(self.accounts[1]['successes'], 2)
         self.assertEqual(self.accounts[1]['requests'], 2)
         self.assertFalse(self.mock.errors)
+
+    def test_codex_warmup_user_turns_and_usage(self):
+        def turn(kind, ident, **extra):
+            details = dict(thread_id='parent', request_kind=kind, turn_id=ident, **extra)
+            return {'thread_id': 'parent', 'turn_id': ident, 'x-codex-turn-metadata': json.dumps(details)}
+
+        peer = self.client()
+        self.mock.events[1] = [{'type': 'response.completed', 'response': {
+            'id': 'warm', 'status': 'completed', 'output': [], 'usage': {'input_tokens': 2}}}]
+        warm = body(generate=False, input=[], client_metadata=turn('prewarm', '', model=transport.MODEL))
+        self.roundtrip(peer, warm)
+        self.assertIs(self.mock.requests[0]['generate'], False)
+        self.assertEqual(self.mock.requests[0]['input'], [])
+        self.assertFalse(gw.ROUTES.usage.previous)
+        meta = turn('turn', 'one', turn_started_at_unix_ms=1000, turn_trigger='user', reasoning_effort='low')
+        meta.update(root_turn_id='one', parent_turn_id='parent-turn')
+        self.roundtrip(peer, body(previous_response_id='warm', client_metadata=meta))
+        self.assertNotIn('generate', self.mock.requests[1])
+        self.assertEqual(self.mock.requests[1]['client_metadata'], meta)
+        self.roundtrip(peer, body(previous_response_id='resp_2', client_metadata=turn('turn', 'two')))
+        compact = turn('compaction', 'two', compaction={'phase': 'mid_turn'})
+        self.roundtrip(peer, body(previous_response_id='resp_3', client_metadata=compact,
+                                  input=[{'type': 'compaction_trigger'}]))
+        self.assertEqual(self.mock.requests[-1]['client_metadata'], compact)
+        self.assertEqual(len(self.mock.connections), 1)
+        usage = gw.admin_status()['usage_5h']
+        self.assertEqual(usage['channels']['codex:ws_warmup']['input_tokens'], 2)
+        self.assertEqual(usage['channels']['codex:ws_full']['responses'], 1)
+        self.assertEqual(usage['channels']['codex:ws_delta']['responses'], 2)
+        self.assertEqual(usage['overall']['same']['responses'], 2)
+        self.assertFalse(gw.ROUTES.in_flight)
+
+    def test_warmup_is_only_an_empty_non_generating_first_create(self):
+        warm = body(generate=False, input=[])
+        digest = transport.validate_create(warm.copy(), None, None)
+        for bad in (body(input=[]), body(generate=False), body(input=[], generate=0), body(input=[], generate=None),
+                    body(input=[], generate=True), body(input=[], generate='false'), dict(warm, store=True),
+                    dict(warm, background=True), dict(warm, previous_response_id='earlier')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                transport.validate_create(bad, None, None)
+        with self.assertRaises(ValueError):
+            transport.validate_create(warm, 'previous', digest)
+        with self.assertRaises(ValueError):
+            transport.validate_create(body(previous_response_id='wrong'), 'warm', digest)
+        with self.assertRaises(ValueError):
+            transport.validate_create(body(previous_response_id='warm', tools=[{}]), 'warm', digest)
+
+    def test_codex_timed_tool_delta_and_compaction_keep_original_metadata(self):
+        peer = self.client()
+        clock = 'x-codex-ws-stream-request-start-ms'
+        meta = {'thread': 'stable', clock: '1800000000000'}
+        settings = {'reasoning': {'effort': 'disabled', 'context': 'all_turns'}, 'client_metadata': meta}
+        tools = {'type': 'additional_tools', 'tools': [{'type': 'namespace', 'name': 'functions', 'tools': []}]}
+        self.roundtrip(peer, body(**settings, input=[tools, {'role': 'user', 'content': 'time'}]))
+        # Codex updates its send time on each create; object order is not semantic.
+        delta = body(previous_response_id='resp_1', reasoning={'context': 'all_turns', 'effort': 'disabled'},
+                     stream_options={'include_usage': True},
+                     client_metadata={clock: '1800000000001', 'thread': 'stable',
+                                      'ws_request_header_traceparent': 'trace', 'ws_request_header_tracestate': 'test'},
+                     input=[{'type': 'custom_tool_call_output', 'call_id': 'c', 'output': 'UTC'}, tools])
+        self.roundtrip(peer, dict(reversed(list(delta.items()))))
+        window = {'type': 'compaction', 'encrypted_content': 'opaque'}
+        self.mock.events[3] = [{'type': 'response.completed', 'response': {
+            'id': 'resp_3', 'status': 'completed', 'output': [window]}}]
+        self.roundtrip(peer, body(previous_response_id='resp_2', **settings, input=[{'type': 'compaction_trigger'}]))
+        # A full reconstruction after compaction can replace the baseline, including effort.
+        self.roundtrip(peer, body(input=[window], reasoning={'effort': 'max'}))
+        self.roundtrip(peer, body(previous_response_id='resp_4', reasoning={'effort': 'max'},
+                                  client_metadata={clock: '1800000000002'}))
+        self.assertEqual([d for _, d in self.mock.wire], [False, True, True, False, True])
+        self.assertEqual(self.mock.requests[0]['client_metadata'], meta)
+        self.assertEqual(self.mock.requests[1], {k: v for k, v in delta.items() if k != 'stream'})
+        self.assertEqual(self.mock.requests[3]['input'], [window])
+        self.assertEqual(len(self.mock.connections), 1)
+        self.assertFalse(self.mock.errors)
+
+    def test_codex_timestamp_is_not_a_wildcard_for_changed_settings(self):
+        clock = 'x-codex-ws-stream-request-start-ms'
+        metadata = {clock: '1800000000010', 'thread': 'main'}
+        full = body(client_metadata=metadata, reasoning={'effort': 'high'}, tools=[{'name': 'a'}, {'name': 'b'}])
+        fingerprint = transport.validate_create(full, None, None)
+        delta = dict(full, previous_response_id='last', client_metadata={**metadata, clock: '1800000000011'})
+        self.assertEqual(transport.validate_create(delta, 'last', fingerprint), fingerprint)
+        for change in ({'client_metadata': {**metadata, 'thread': 'other'}},
+                       {'client_metadata': {**metadata, 'unknown': 'added'}},
+                       {'client_metadata': {**metadata, clock: {'other': 1}}},
+                       {'client_metadata': {clock: '1800000000011'}}, {clock: '1800000000011'},
+                       {'reasoning': {'effort': 'max'}}, {'tools': list(reversed(full['tools']))},
+                       {'prompt_cache_key': 'other'}, {'previous_response_id': 'wrong'},
+                       {'instructions': 'changed'}, {'service_tier': 'priority'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                transport.validate_create({**delta, **change}, 'last', fingerprint)
+
+    def test_codex_turn_metadata_cannot_change_identity_or_unknown_fields(self):
+        name = 'x-codex-turn-metadata'
+        raw = {'thread_id': 'same', 'session_id': 'same', 'turn_id': 'one', 'window_number': 0}
+        meta = {name: json.dumps(raw), 'turn_id': 'one'}
+        fingerprint = transport.validate_create(body(client_metadata=meta), None, None)
+        for change in ({'session_id': 'other'}, {'thread_id': 'other'}, {'window_number': 1}, {'future': True}):
+            updated = {**meta, name: json.dumps(dict(raw, turn_id='two', **change))}
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                transport.validate_create(body(previous_response_id='last', client_metadata=updated), 'last', fingerprint)
+        for value in ('not JSON', '[]', '{}', {'turn_id': 'other'}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                transport.validate_create(body(previous_response_id='last', client_metadata={name: value}), 'last', fingerprint)
+
+    def test_parallel_codex_sockets_share_affinity_not_response_ids(self):
+        root, worker = self.client(), self.client()
+        self.roundtrip(root, body())
+        task = {'type': 'agent_message', 'author': '/root', 'recipient': '/root/read', 'content': []}
+        self.roundtrip(worker, body(input=[task]))  # Same prompt_cache_key, different connection.
+        owner = next(iter(gw.ROUTES.bindings.values()))
+        self.roundtrip(root, body(previous_response_id='resp_1'))
+        self.assertTrue(gw.ROUTES.owns(owner))
+        self.roundtrip(worker, body(previous_response_id='resp_2'))
+        self.assertEqual(len(self.mock.connections), 2)
+        self.assertEqual(self.accounts[0]['successes'], 4)
+        self.assertEqual(len(gw.ROUTES.bindings), 1)
+        self.assertFalse(gw.ROUTES.in_flight)
+        root.send_json(body(previous_response_id='resp_4'))  # Worker's response cannot seed the parent.
+        with self.assertRaises(transport.Closed):
+            next(messages(root))
+        self.assertEqual(len(self.mock.requests), 4)
+
+    def test_expired_or_evicted_binding_cannot_be_rejoined_by_an_old_socket(self):
+        for reason in ('expiry', 'eviction'):
+            with self.subTest(reason=reason):
+                peer = self.client()
+                first = self.roundtrip(peer, body())
+                with gw.LOCK:
+                    pin = next(iter(gw.ROUTES.bindings.values()))
+                    if reason == 'expiry':
+                        pin.last_used -= gw.ROUTES.ttl + 1
+                        gw.ROUTES.loads()
+                    else:
+                        gw.ROUTES.capacity = 1
+                        gw.account_order(gw.session_route({'prompt_cache_key': 'another'}))
+                    self.assertFalse(gw.ROUTES.owns(pin))
+                self.roundtrip(self.client(), body())
+                peer.send_json(body(previous_response_id=first['response']['id']))
+                self.assertEqual(next(messages(peer))['type'], 'siwc.ws.unavailable')
+        self.assertEqual(len(self.mock.requests), 4)
+
+    def test_stale_socket_stays_retired_after_rebinding_to_same_account(self):
+        peer = self.client()
+        self.roundtrip(peer, body())
+        other = self.add_alternative()
+        route = gw.session_route(body(), {'X-SIWC-Upstream': 'codex'})
+        with gw.LOCK:
+            gw.ROUTES.bind(route, other['id'])
+            gw.ROUTES.bind(route, self.accounts[0]['id'])
+        peer.send_json(body(previous_response_id='resp_1'))
+        self.assertEqual(next(messages(peer))['type'], 'siwc.ws.unavailable')
+        self.assertEqual(len(self.mock.requests), 1)
 
     def test_continuations_are_socket_local(self):
         c = self.client()
@@ -425,6 +580,44 @@ class WebSocketTests(unittest.TestCase):
         client.send_json({'type': 'siwc.ws.resume', 'id': key, 'offset': offset})
         return messages(client)
 
+    def test_upload_budget_grows_with_received_bytes_and_stays_bounded(self):
+        self.assertEqual(transport.upload_limit(10, 0), 130)
+        self.assertEqual(transport.upload_limit(10, 5 * 1024 * 1024), 450)
+        self.assertEqual(transport.upload_limit(10, transport.LIMIT), 910)
+
+    def test_slow_upload_receipts_are_per_create_and_never_replayed(self):
+        c = self.client()
+        raw = transport.encode(body(input=[{'role': 'user', 'content': '一张图🖼' * 50}]))
+        frames = messages(c)
+        with patch.multiple(transport, UPLOAD_BASE=0.25, UPLOAD_RATE=200, UPLOAD_IDLE=2, PROGRESS_INTERVAL=0):
+            c.send_json({'type': 'siwc.ws.prepare', 'upload_progress': True})
+            ready = next(frames)
+            self.assertTrue(ready['upload_progress'])
+            prefix = raw[:-12]
+            c.send(ws.TextMessage(data=prefix, message_finished=False))
+            n = 0
+            while n < len(prefix.encode()):
+                receipt = next(frames)
+                self.assertEqual(receipt['type'], 'siwc.ws.upload')
+                self.assertFalse(receipt['complete'])
+                self.assertGreater(receipt['bytes'], n)
+                n = receipt['bytes']
+            self.assertEqual(n, len(prefix.encode()))
+            self.assertFalse(self.mock.connections)
+            time.sleep(0.33)  # longer than the unextended upload budget
+            c.send(ws.TextMessage(data=raw[len(prefix):]))
+            self.assertEqual(next(frames), {'type': 'siwc.ws.upload', 'bytes': len(raw.encode()), 'complete': True})
+            self.assertEqual(next(frames)['type'], 'response.created')
+            next(e for e in frames if e['type'] == 'response.completed')
+        replay = self.resume(ready['id'])
+        self.assertEqual(next(replay)['type'], 'response.created')
+        self.assertEqual(next(replay)['type'], 'response.output_item.added')
+        self.assertNotIn('upload_progress', self.mock.requests[0])
+        self.prepare(c)  # same socket, legacy client has not requested receipts
+        c.send_json(body())
+        self.assertEqual(next(frames)['type'], 'response.created')
+        self.assertEqual(len(self.mock.requests), 2)
+
     def test_upload_progress_idle_and_absolute_deadline(self):
         raw = transport.encode(body())
         with patch.multiple(transport, UPLOAD_IDLE=0.4, UPLOAD_LIMIT=2):
@@ -439,8 +632,10 @@ class WebSocketTests(unittest.TestCase):
                 c = self.client()
                 key = self.prepare(c)
                 c.send(ws.TextMessage(data=raw[:10], message_finished=False))
-                self.assertEqual(next(messages(c))['reason'], 'upload_timeout')
-                self.assertEqual(next(self.resume(key))['type'], 'siwc.ws.unavailable')
+                rejection = next(messages(c))
+                self.assertEqual(rejection, {'type': 'siwc.ws.unavailable', 'reason': 'upload_timeout',
+                                             'cause': 'idle' if idle < limit else 'limit', 'bytes': 10})
+                self.assertEqual(next(self.resume(key)), rejection)
         self.assertEqual(len(self.mock.requests), 1)
 
     def test_lost_partial_upload_is_safe_only_after_owner_stops(self):
@@ -482,10 +677,65 @@ class WebSocketTests(unittest.TestCase):
         self.assertEqual(next(self.resume(key))['type'], 'siwc.ws.unknown')
         self.assertEqual(len(self.mock.requests), 1)
 
-    def test_late_lost_reference_is_not_a_replay_signal(self):
-        self.mock.events[1] = [{'type': 'response.failed', 'response': {'id': 'r', 'status': 'failed',
-                                'error': {'code': 'previous_response_not_found'}}}]
-        self.assertEqual(self.roundtrip(self.client(), body())['code'], 'siwc_ws_rejected')
+    def test_wrapped_codex_errors_are_redacted_and_only_early_rejections_signal_retry(self):
+        for code in ('previous_response_not_found', 'websocket_connection_limit_reached'):
+            event = {'type': 'error', 'status': 400, 'error': {'code': code, 'message': 'private'}}
+            self.mock.events[len(self.mock.requests) + 1] = [event]
+            early = self.roundtrip(self.client(), body())
+            self.assertEqual(early['error']['code'], code)
+            self.assertEqual(early['code'], code)
+            self.assertNotIn('private', str(early))
+            self.mock.events[len(self.mock.requests) + 1] = [{'type': 'response.failed', 'response': {
+                'id': 'r', 'status': 'failed', 'error': event['error']}}]
+            late = self.roundtrip(self.client(), body())
+            self.assertEqual(late['status_code'], 400)
+            self.assertEqual(late['code'], 'siwc_ws_rejected')
+            self.assertNotIn(code, str(late))
+        self.assertEqual(len(self.mock.requests), 4)
+
+    def test_codex_status_and_nested_retry_after_without_header_disclosure(self):
+        self.mock.events[1] = [{'type': 'error', 'status': 429, 'headers': {'Retry-After': '1'},
+            'error': {'message': 'private', 'headers': {'retry-after': '135', 'x-secret': 'private'}}}]
+        outcome = self.roundtrip(self.client(), body())
+        self.assertFalse(outcome['retryable'])
+        self.assertEqual(outcome['status_code'], 429)
+        self.assertEqual(outcome['error']['code'], 'siwc_ws_busy')
+        self.assertEqual(outcome['error']['message'], outcome['message'])
+        self.assertNotIn('private', str(outcome))
+        self.assertNotIn('headers', str(outcome))
+        self.assertGreater(self.accounts[0]['cooldown_until'], gw.now() + 125)
+        self.assertEqual(len(self.mock.requests), 1)
+
+    def test_codex_interrupt_has_its_own_ack_not_a_second_inference(self):
+        self.mock.wait_for_interrupt = True
+        interrupt = {'type': 'response.interrupt', 'response_id': 'active', 'mode': 'discard_partial_items'}
+        ack = {'type': 'response.interrupt.accepted', 'response_id': 'active'}
+        terminal = {'type': 'response.incomplete', 'response': {'id': 'active', 'status': 'incomplete'}}
+        for i, replies in enumerate(([ack, terminal], [terminal, ack])):
+            self.mock.events[2*i+1] = [{'type': 'response.created', 'response': {'id': 'active'}}]
+            self.mock.events[2*i+2] = replies
+            peer = self.client()
+            peer.send_json(body())
+            frames = messages(peer)
+            self.assertEqual(next(frames)['type'], 'response.created')
+            peer.send_json(interrupt)
+            self.assertEqual([next(frames), next(frames)], replies)
+            self.assertEqual(self.mock.requests[-1], interrupt)
+            self.assertFalse(gw.ROUTES.in_flight)
+        self.assertEqual(self.accounts[0]['requests'], 2)
+        self.assertEqual(self.accounts[0]['successes'], 2)
+
+    def test_codex_interrupt_cannot_target_another_response(self):
+        self.mock.wait_for_interrupt = True
+        self.mock.events[1] = [{'type': 'response.created', 'response': {'id': 'active'}}]
+        peer = self.client()
+        peer.send_json(body())
+        self.assertEqual(next(messages(peer))['type'], 'response.created')
+        peer.send_json({'type': 'response.interrupt', 'response_id': 'other', 'mode': 'discard_partial_items'})
+        with self.assertRaises(transport.Closed):
+            next(messages(peer))
+        self.assertEqual(len(self.mock.requests), 1)
+        self.assertFalse(gw.ROUTES.in_flight)
 
     def test_inflight_recovery_survives_client_tcp_loss(self):
         ready, release = threading.Event(), threading.Event()
@@ -558,9 +808,26 @@ class WebSocketTests(unittest.TestCase):
                 else:
                     with self.assertRaises(transport.Closed):
                         next(frames)
-                expected = 'siwc.ws.unknown' if cancel else 'siwc.ws.interrupted'
-                self.assertEqual(next(self.resume(key, 1)), {'type': expected})
+                expected = {'type': 'siwc.ws.unknown'} if cancel else {
+                    'type': 'siwc.ws.interrupted', 'reason': 'upstream_timeout'}
+                self.assertEqual(next(self.resume(key, 1)), expected)
             release.set()
+
+    def test_first_response_timeout_does_not_authorize_a_new_create(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        def hold():
+            release.wait(3)
+            yield {'type': 'response.created', 'response': {'id': 'late'}}
+        self.mock.events[1] = hold()
+        c = self.client()
+        key = self.prepare(c)
+        with patch.object(gw, 'UPSTREAM_TIMEOUT', 0.2):
+            c.send_json(body())
+            with self.assertRaises(transport.Closed):
+                next(messages(c))
+        self.assertEqual(next(self.resume(key)), {'type': 'siwc.ws.unknown', 'reason': 'upstream_timeout'})
+        self.assertEqual(len(self.mock.requests), 1)
 
     def test_recovery_unknown_after_submission_or_buffer_limit(self):
         c = self.client()
@@ -647,6 +914,25 @@ if __name__ == '__main__':
         assert 'seconds remaining' in str(result['output'])
         assert 'previous_response_id' not in after and after['reasoning']['effort'] == 'max'
         assert after['service_tier'] == 'priority' and not any(t.get('name') == 'curr_time' for t in after['tools'])
+
+    with fixture(codex_count=2) as (port, mock, _):
+        # A 429 on a tool delta forces a full upload. Delay a partial read on
+        # the replacement connection longer than Pi's configured SDK timeout.
+        mock.events[2] = [{'type': 'error', 'status_code': 429}]
+        receive = transport.Downstream.receive
+        paused = threading.Event()
+        def slow_upload(self):
+            yield from receive(self)
+            if (self.client.size and self.ticket and not self.ticket.submitted and
+                    len(mock.requests) == 2 and not paused.is_set()):
+                paused.set()
+                time.sleep(1.2)
+        with patch.object(transport.Downstream, 'receive', slow_upload):
+            subprocess.run(['node', 'pi/test/rpc-smoke.mjs'], check=True, timeout=35,
+                           env={**os.environ, 'SIWC_WS_TEST_PORT': str(port), 'SIWC_WS_TEST_UPLOAD': '1'})
+        assert paused.is_set() and not mock.errors
+        assert [delta for _, delta in mock.wire] == [False, True, False]
+        assert mock.requests[2]['input'][-1] == mock.requests[1]['input'][0]
 
     def disconnect_after_created(provider, *numbers):
         deliver = transport.Downstream.send_json

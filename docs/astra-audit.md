@@ -117,7 +117,7 @@ RPC 验证复现：把 `PI_TEST_CLI` 设置为本机 Pi 安装目录下 `dist/bu
 
 ## 边界与待验证项
 
-1. 原生模式实现的是[公开 Responses beta](https://developers.openai.com/api/docs/guides/persistent-reasoning)，不是 Codex 私有配置。上游可能拒绝 `clock`、Fast、托管工具、媒体或压缩接口。请按指南先做一次小型基线验证，再逐项决定是否开启。`/ultra` 是复用 Pi 子代理的策略而非新的模型推理档。
+1. 原生模式实现的是[公开 Responses beta](https://developers.openai.com/api/docs/guides/persistent-reasoning)，不是 Codex 私有配置。上游可能拒绝 `clock`、Fast、托管工具、媒体或压缩接口。请按指南先做一次小型基线验证，再逐项决定是否开启。
 2. `X-SIWC-Upstream` 只隔离通道类型；正常调用仍可能在同类账号间切换。文件、向量库、加密项不保证跨账号可用。自动压缩与托管工具的原生补充项只在内存里保留，不能在进程重启后恢复。
 3. 本次未实现 WebSocket 增量传输、跨进程任务调度/休眠唤醒、后台响应查询取消、Files 上传、本地视频分段解码、原生 Computer Use/Tool Search 编排或会话内原生 effort 更新。视频支持已有服务端文件 ID。当前保持 HTTP SSE，未开放任何新监听端口。
 4. 离线测试不是负载或长稳测试。建议发布前保留旧脚本，更新后先查健康状态、目录和只读能力接口。若基线有回归，停用扩展并还原旧脚本。上线及重启需单独批准。

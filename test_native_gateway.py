@@ -128,6 +128,7 @@ class NativeGatewayTests(unittest.TestCase):
         self.assertEqual(caps['features'], {'route_selection': True, 'compact': True, 'single_attempt': True,
                                            'websocket_delta': gw.WS is not None,
                                            'websocket_resume': hasattr(gw.WS, 'Recovery'),
+                                           'websocket_upload_progress': hasattr(gw.WS, 'UPLOAD_PROGRESS'),
                                            'websocket_upstream_interrupt': hasattr(gw.WS, 'UPSTREAM_INTERRUPTED')})
         self.assertEqual(caps['routes']['codex'], {'listed': False, 'metadata': {}, 'source': 'siwc_fallback'})
         self.assertTrue(caps['routes']['siwc']['listed'])

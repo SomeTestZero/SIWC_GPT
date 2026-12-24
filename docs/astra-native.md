@@ -6,9 +6,9 @@
 
 ## 安装和回滚
 
-将仓库中的整个 `pi/siwc-astra/` 复制到 `~/.pi/agent/extensions/siwc-astra/`，包括 `index.ts`、`protocol.mjs`、`media.mjs`、`transport.mjs`、`native.mjs`、`tools.mjs`、`patch.mjs`。不要把测试目录复制进去。若已有旧版，先移出自动发现目录备份。用 `/reload` 或重启再执行 `/capabilities local`。已有全局安装时不要再用 `-e` 重复加载。
+将仓库中的整个 `pi/siwc-astra/` 复制到 `~/.pi/agent/extensions/siwc-astra/`，包括 `index.ts`、`protocol.mjs`、`media.mjs`、`transport.mjs`、`native.mjs`、`tools.mjs`、`patch.mjs`、`agents.mjs`、`team.mjs`、`worker.mjs`。不要把测试目录复制进去。若已有旧版，先移出自动发现目录备份。用 `/reload` 或重启再执行 `/capabilities local`。已有全局安装时不要再用 `-e` 重复加载。
 
-`/astra-reset` 恢复本人的扩展默认值。除下方六项个人默认值外，会话内的修改与原生回放状态只在当前进程内保存，切模型、切分支、换会话或重载都会复位。卸载时把扩展目录整个移出 `extensions/` 后 `/reload`。网关是独立部署的；撤回时恢复上一版脚本和环境变量并重启服务。代码不会自动发布，不需要迁移账号库。
+`/astra-reset` 恢复本人的扩展默认值。除下方七项个人默认值与本机团队调度参数外，会话内的修改与原生回放状态只在当前进程内保存，切模型、切分支、换会话或重载都会复位。卸载时把扩展目录整个移出 `extensions/` 后 `/reload`。网关是独立部署的；撤回时恢复上一版脚本和环境变量并重启服务。代码不会自动发布，不需要迁移账号库。
 
 ## 个人默认值
 
@@ -27,12 +27,13 @@ Astra 默认使用 `/vision original`；可用 `/vision auto` 暂时恢复提供
 }
 ```
 
-这六项独立保存，缺省关闭。**以下设置命令直接生效并写回个人文件**，每次只合并指定字段，保留其他键。文件损坏或不可写时只修改当前会话并提示未保存。状态查询、无效参数、`/astra-compact now`（单次压缩）、路由和计时任务不写入该文件。`/astra-reset` 恢复已保存的偏好，不是恢复出厂设置；其他已运行的 Pi 进程需 `/reload`。
+这七项独立保存，缺省关闭。**以下设置命令直接生效并写回个人文件**，每次只合并指定字段，保留其他键。文件损坏或不可写时只修改当前会话并提示未保存。状态查询、无效参数、`/astra-compact now`（单次压缩）、路由和计时任务不写入该文件。`/astra-reset` 恢复已保存的偏好，不是恢复出厂设置；其他已运行的 Pi 进程需 `/reload`。
 
 | 偏好 | 设置命令 | 保存值和行为 |
 |---|---|---|
 | `ws` | `/astra-ws only`、`on`、`off` | `"only"` 禁止推理回退 HTTP；`true` 优先 WS；`false` 使用 SSE。保存的是所选策略，不是瞬时连接状态。见 [WS 续收与原请求重试](websocket.md#ws-断线续收与原请求重试)。 |
 | `fast` | `/fast on`、`/fast off` | 布尔值；优先档可能消耗更多额度。 |
+| `agentMode` | `/astra-agents on`、`readonly`、`dev`、`off` | [Codex V2 模式](#codex-v2-原生多智能体)，仅在兼容的可信会话恢复；不会新增本机权限。 |
 | `compact` | `/astra-compact codex`、`auto`、`off` 或整数 | 字符串，分别为窗口 90%、上游决定、关闭或固定阈值（如 `"200000"`）。超出本机模型窗口则不启用。 |
 | `toolSearch` | `/astra-tools search client`、`/astra-tools search off`、`/astra-tools server read` | `"client"`、`"off"` 或 `"server read"` 等带明确函数名单的模式。本机工具权限不足时不扩大权限、不覆盖偏好。 |
 | `additionalTools` | `/astra-tools additional on`、`off` | 布尔值。开启时把新注册工具的定义追加到当前轮次；关闭时常规工具清单整体更新，搜索仍可独立工作。 |
@@ -40,7 +41,68 @@ Astra 默认使用 `/vision original`；可用 `/vision auto` 暂时恢复提供
 
 用 `/capabilities local`、`/astra-tools status`、`/astra-ws status`、`/fast status`、`/astra-compact status` 查看。启动时不联网；首次任务前检查 WS。
 
-`pi-yyp-config` 3.1.3 按白名单传递这六项，不镜像整个文件。不自动推送：主力机执行 `pi-sync publish`，消费机执行 `pi update --extensions`，核对快照编号后重启 Pi。单机覆盖和停用同步仍优先；消费机本地修改可能被下次更新覆盖。
+`pi-yyp-config` 3.1.4 按白名单传递这七项，不镜像整个文件。不自动推送：主力机执行 `pi-sync publish`，消费机执行 `pi update --extensions`，核对快照编号后重启 Pi。单机覆盖和停用同步仍优先；消费机本地修改可能被下次更新覆盖。
+
+## Codex V2 原生多智能体
+
+在 `gxy-gpt/gpt-6.3-astra` 会话里，**只需开启一次 `/astra-agents on`，之后照常描述任务**。不必指定子代理数量或要求并行。主模型可以直接完成，也可以通过原生工具分工、等待和汇总。开关本身不发推理请求，不插入委派提示，也不强制调用工具。
+
+```text
+/astra-agents on
+检查网关的断线重试有没有重复执行工具的风险，修复问题并补回归测试。
+```
+
+| 命令 | 行为 |
+|---|---|
+| `/astra-agents on` | 自主开发。主模型保留 Pi 的推理档位。每次创建子代理时，由发起任务的模型通过 `spawn_agent.reasoning_effort` 选择档位；省略则跟随直接父代理。不改变本机设置或预算。 |
+| `/astra-agents readonly` | 只读模式。仅允许工作区文本 `read` 和原生通讯，不能改文件、运行终端。 |
+| `/astra-agents status`、`list` | 查看实际子请求和回传数，或列出每名工作者的状态、请求档位、来源和最近的上游回报（若有）。回传数只计获得上游完成终态的信箱消息，可能包含失败通知。 |
+| `/astra-agents stop /root/tests`、`stop all` | 中断指定子树或当前全部工作者；主模型可继续。Esc 取消整轮。不会回滚已执行的操作。 |
+| `/astra-agents clear`、`off` | 清空队员和上下文，或退出原生模式并恢复通用工具。 |
+
+<details>
+<summary>高级选项（正常使用无需调整）</summary>
+
+| 命令 | 行为 |
+|---|---|
+| `/astra-agents dev` | 按已保存的自定义子推理档工作，主模型用 Pi 原档位。`on` 不受旧的固定子推理档影响。 |
+| `/astra-agents parallel 4` | 默认 4 个并发子推理，范围 1–32，多余请求排队。等待工具或子任务不占推理名额。并发不能突破实际网关容量（本项目默认共 12 条 WS 连接，主会话和其他用户也占用）。 |
+| `/astra-agents depth 2` | 默认两层（主 → 子 → 孙），1–8。设 1 禁止再委派，修改深度会清空队伍。 |
+| `/astra-agents effort auto` | 自定义子档位跟随主模型，off/minimal 映射 low。可指定 low、medium、high、xhigh、max。主动调整此项时 `on` 转为自定义开发。 |
+| `/astra-agents timeout 0`、`rounds 0` | 每次启动或追加任务的分钟数（0–1440）与推理轮数（0–10000），默认不另设限。 |
+| `/astra-agents budget 256`、`output 0` | 每条用户请求的整个子树合计最多 256 次子推理（0–100000）；单次输出默认模型决定，可指定 128–128000 tokens。0 表示不另设限。额度按实际请求分别消耗。 |
+| `/astra-agents defaults`、`help` | 恢复上述调度参数默认值，或显示用法。 |
+
+</details>
+
+**按任务选档**：`on` 只提供 Codex 目录实际列出的常规档（low、medium、high、xhigh、max）。同级可以不同；例如主模型为 max，子代理选 low，孙代理未指定时继承 low。档位在创建时确定，后续工具轮和 `followup_task` 沿用该工作者的档位。主模型不传参数时，所有子代理都可能继承 max，并不保证节省额度。没有目录档位时只提供继承；Pi 的 off/minimal 在子请求中映射为 low。
+
+**兼容性**：Codex 保留工具的 `reasoning_effort` 必须是可选字符串，声明 `enum` 会触发 HTTP 400。客户端校验允许值，不接受未知档位或其他工具上的同名参数。若 HTTP 400 在生成前明确拒绝 `collaboration.spawn_agent` 的保留结构、本任务尚无协作调用，当前模式改用不带该字段的声明并跟随父级。仅在 Pi 允许重试、无排队输入且没有媒体或托管工具时自动重试一次。普通 WS 拒绝、限流或中断不据此重发。
+
+**工作区与授权**：子代理不复制父对话；开发模式带入 Pi 已加载的项目规则，工作者只获得当前 Pi 已启用的内置 `read`、`ls`、`find`、`grep`、`edit`、`write`、`bash`、`powershell` 的交集。工作者推理可以并行；本机工具只在主模型调用 `wait_agent` 期间经 Pi 的 `ctx.executeTool` 串行处理，沿用校验和权限钩子，不绕过拒绝。文件工具要求工作区相对路径，不跟随链接；同一任务中一个文件经 `edit/write` 成功修改后，其他工作者不能再通过这两个工具改它。**共享工作区，不是沙箱**：终端具备主会话的系统权限，文件保护不覆盖 shell 和主模型操作。分派时明确文件分工，敏感项目用只读模式。
+
+**原生协议**：模型发起 `collaboration.spawn_agent`，客户端把上游生成的加密任务按 [Codex V2](https://github.com/openai/codex/pull/28368) 的 `agent_message` 格式送达。`list_agents` 查询路径，`send_message` 在下一次推理交付（不自动唤醒），`followup_task` 复用空闲队员，`wait_agent` 可重复等待并收取消息和结果，`interrupt_agent` 中断子树。上游处理 `NEW_TASK`、`MESSAGE`、`FINAL_ANSWER`，Pi 管理任务和工具。不是提示词、`effort:ultra` 或托管 `multi_agent.enabled`。
+
+**生命周期**：任务结束时释放连接、取消未完成的子任务；已成功的工作者可在同一会话的下一个问题用原路径继续。最多 64 个任务路径，跨轮只保留内存内的已完成上下文（合计 32 MiB），不保存活跃进程或创建可重启的子会话文件。切换模式、会话、分支、模型、重载或复位会清空。**模式会保存，工作者不会保存。** `on`、`readonly`、`dev` 校验成功后写入用户目录 `siwc-astra.json` 的 `agentMode`；`off` 明确保存关闭（不需要网络）。旧版没有这个字段，升级后请重新选一次。`clear`、`stop` 和状态查询不改偏好。通过 `effort` 从自主开发切到自定义开发时会同时保存 `dev`。
+
+**自动恢复**：可信的 Pi TUI / RPC 会话在切回 Astra 或重载后显示 `Codex V2?`，在首次普通任务或手动压缩前向网关确认路由及 v2 声明，和 WS 共用一次握手。验证失败会停止该轮，不清除默认值，也不会把任务转给 SIWC。启动时不联网，不自动创建子任务。其他模型、未信任项目、非交互的 print/json 子进程不自动开启；如果在恢复前已显式指定 SIWC，则暂不恢复。用 `/astra-agents status` 区分当前状态和已保存的默认模式。
+
+**跨机同步**：pi-sync 3.1.4 只同步 `agentMode`，不传递工作者上下文、工具授权或 `agentOptions` 的预算等本机参数。主力机选择模式后在系统终端运行 `pi-sync publish`；其他电脑运行 `pi update --extensions`，核对编号，重启 Pi。开发模式可使用接收机已有的编辑和终端权限。若某台电脑只允许只读，可在该机的 `settings.json` 合并 `"sync":{"overrides":{"astra":{"agentMode":"readonly"}}}` 后更新。
+
+**路由**：只在网关独立 Codex 目录声明 `multi_agent_version=v2` 时允许启用，主、子请求均限定 Codex，子会话使用独立键和连接。显式 SIWC 时请先 `/astra-route auto`。不与 `/goal`、`/persistent` 混用。启用时屏蔽通用 `subagent`，不向 SIWC 或通用委派降级。两路订阅都拒绝托管 `multi_agent`，SIWC 还会拒绝历史中的 `agent_message`。Codex 对保留函数有结构校验：`list_agents`、`wait_agent` 省略空的 `required`，`timeout_ms` 声明为 `number`。WS 的 `siwc_ws_rejected` 不能单独判定原因。
+
+**手动压缩**：空闲时可直接执行 `/astra-compact now`，无需关闭 V2。压缩只处理主会话，仍走 Codex；不调用工具，不启动或清空工作者。分工前已确认的压缩可以继续回放；如果分工期间生成了包含临时协作记录的新回放，任务结束后会丢弃它。
+
+离线测试：`node --experimental-strip-types --test pi/test/agents.test.mjs`；下文的 `pi/test/tools-rpc.mjs` 还覆盖真实 Pi、模拟上游的 SSE/WS 及关闭后通用模式恢复。
+
+以下为**可选的真实额度测试**（`PI_SDK_PATH` 指向 Pi 安装包目录）。两名工作者分别读取随机码，核对并发、两份原生答案和最终校验码；不带入当前项目。`agents-dev` 还在独立临时目录中允许一次固定的 write、edit 和 `node --check demo.js`，并检查最终文件内容。`agents-effort` 用 medium 主模型，核对一个显式 low、一个省略档位的工作者，以及上游实际回报。只看到部分正确文本而没有完成终态不算通过。
+
+```sh
+node tools/siwc_pi_verify.mjs --live codex ws agents
+node tools/siwc_pi_verify.mjs --live codex sse agents
+node tools/siwc_pi_verify.mjs --live codex ws agents-dev
+node tools/siwc_pi_verify.mjs --live codex ws agents-effort
+```
 
 ## 不依赖新网关的本地功能
 
@@ -50,13 +112,10 @@ Astra 默认使用 `/vision original`；可用 `/vision auto` 暂时恢复提供
 /persistent status
 /persistent off
 /persistent stop
-/ultra on
-/ultra off
 ```
 
-- `/goal 文本` 直接启动目标。`/persistent agent [1-5]`（或 `on`）只预置**下一个**任务；默认最多 3 次额外续跑。没有预置时 `/goal` 使用本地模式。一次性的 Goal/Ultra 行为提示追加到当前任务尾部，不再重写最早的系统提示，以减少缓存前缀变化。模型判断仍有可执行的下一步时，末行用 `[[ASTRA:CONTINUE]]` 请求续跑。完成、阻塞、无进展、重复步骤、中止、出错或已有排队输入时不按此标记追加。WS 原请求重试不注入续跑提示，与本地目标续跑分开。经过 20 分钟或累计输出达到 80,000 token 后不再注入续跑。这些边界只控制扩展追加的请求，不取消普通工具循环，不是整次运行的计费硬上限。
+- `/goal 文本` 直接启动目标。`/persistent agent [1-5]`（或 `on`）只预置**下一个**任务；默认最多 3 次额外续跑。没有预置时 `/goal` 使用本地模式。扩展把续跑说明追加到当前任务末尾，不改写最早的系统提示，以减少缓存前缀变化。模型判断仍有可执行的下一步时，末行用 `[[ASTRA:CONTINUE]]` 请求续跑。完成、阻塞、无进展、重复步骤、中止、出错或已有排队输入时不按此标记追加。WS 原请求重试不注入续跑提示，与本地目标续跑分开。经过 20 分钟或累计输出达到 80,000 token 后不再注入续跑。这些边界只控制扩展追加的请求，不取消普通工具循环，不是整次运行的计费硬上限。
 - `off` 关闭预置或不再续跑，`stop` 同时尝试中止当前持续任务；普通任务用 Esc。没有系统后台服务、定时唤醒或重启自动恢复。
-- `/ultra on` 要求已有活动的 `subagent` 工具。它向模型提供本地委派策略（最多两个非递归工作者的指导，非运行时硬限制），由主模型按任务决定是否使用。不是 Codex 私有 Ultra 编排，不发送 `effort: ultra`，也不改变 Pi 权限。子代理有独立用量。
 
 ## 推荐：订阅通道上的计时与原生压缩
 
@@ -94,12 +153,13 @@ Astra 默认使用 `/vision original`；可用 `/vision auto` 暂时恢复提供
 
 ## 原生请求开关
 
-建议先用新会话，一次只启用一项。上面六项设置会保存，其他选项按命令说明在当前任务或会话生效。实验性选项可能导致上游报错、消耗更多额度或把更多内容发给上游；不支持时先 `/astra-reset`。扩展不在请求出错后自动改成另一种协议重发。
+建议先用新会话，一次只启用一项。上面七项设置与团队调度参数会保存，其他选项按命令说明在当前任务或会话生效。实验性选项可能导致上游报错、消耗更多额度或把更多内容发给上游；不支持时先 `/astra-reset`。扩展不在请求出错后自动改成另一种协议重发。
 
 | 命令 | 行为 |
 |---|---|
 | `/astra-ws on`、`/astra-ws status`、`/astra-ws off` | [WebSocket 增量传输](websocket.md)。须新版网关启用；可在个人默认值中预置。 |
 | `/capabilities local` | 只看本地状态及命令。 |
+| `/astra-agents on`、`readonly`、`status`、`off` | [Codex V2 原生多智能体](#codex-v2-原生多智能体)，初始关闭，模式持久化并支持同步。 |
 | `/capabilities` | 读取当前已配置网关的缓存快照。不使用推理请求，不记录 API Key，不跟随重定向。 |
 | `/astra-route codex`、`/astra-route siwc`、`/astra-route auto` | 两种显式路由先确认网关支持 `route_selection`，否则保持原设置。`auto` 回到原路由。更换路由会清空回放和持续模式预置，建议开启新会话。 |
 | `/persistent native [0-3]` | 须先显式选通道。公开 Responses beta：不设固定 effort，发送托管 clock、24h deadline、store:false 和加密推理回传。数字为额外续期上限，默认 0。只在有合适的工具结果时申请，确认 updated 和更晚的截止时间后才计数。不是运行保证。 |
